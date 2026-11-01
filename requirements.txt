@@ -28,7 +28,7 @@ cryptography>=42.0
 upstox-python-sdk>=2.9
 # dhanhq>=2.0
 kiteconnect>=5.0  # Zerodha
-# neo-api-client   # Kotak Neo (from their GitHub)
+kotakneoapi>=3.0.13  # Kotak Neo Trade API (imports as neo_api_client)
 # yfinance>=0.2    # optional: real historical data for the backtester
 # US equities (Alpaca) needs NO extra package - alpaca_data.py talks to the
 # Market Data v2 REST API with `requests`, which is already a dependency.

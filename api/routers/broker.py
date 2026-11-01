@@ -30,10 +30,12 @@ import broker_api
 import config
 import credentials_vault
 import kite_auth
+import kotak_auth
 import upstox_auth
 import user_manager
 from api.auth import CurrentUser, get_current_user, require_admin
-from api.schemas import (BrokerCredentialsRequest, UpstoxExchangeRequest,
+from api.schemas import (BrokerCredentialsRequest, KotakLoginRequest,
+                         KotakSetupRequest, UpstoxExchangeRequest,
                          ZerodhaExchangeRequest)
 from config import Broker, Environment
 from fastapi import APIRouter, Depends, HTTPException
@@ -242,6 +244,127 @@ def zerodha_token_status(user: CurrentUser = Depends(get_current_user)):
             "detail": r.get("user_name") or r.get("error")}
 
 
+# -- Kotak Neo ------------------------------------------------------------------ #
+# No OAuth redirect: the account holder types a TOTP + MPIN here once a day and
+# the server opens the session (kotak_auth.login). Setup (consumer key, mobile,
+# UCC) and the session live where Zerodha's do: encrypted on a client's own
+# record, in .env for the admin. The TOTP and MPIN are never stored.
+KOTAK = "Kotak Neo"
+
+
+def _kotak_setup(user: CurrentUser) -> tuple[str, str, str]:
+    """(consumer_key, mobile, ucc) for whoever is calling."""
+    if user.role == "client":
+        consumer_key, packed = user_manager.get_broker_credentials(user.user_id, KOTAK)
+        mobile, ucc = kotak_auth.unpack_identity(packed)
+        return consumer_key, mobile, ucc
+    return kotak_auth.get_admin_setup()
+
+
+def _kotak_session(user: CurrentUser) -> str:
+    if user.role == "client":
+        return user_manager.get_broker_token(user.user_id, KOTAK) or ""
+    return kotak_auth.get_admin_session()
+
+
+@router.get("/kotak/setup")
+def kotak_setup_summary(user: CurrentUser = Depends(get_current_user)):
+    """Masked values and booleans only — nothing here can open a session."""
+    consumer_key, mobile, ucc = _kotak_setup(user)
+    session = _kotak_session(user)
+    return {
+        "configured": bool(consumer_key and mobile and ucc),
+        "consumer_key_masked": credentials_vault.mask(consumer_key),
+        "mobile_masked": kotak_auth.mask_mobile(mobile),
+        "ucc_masked": credentials_vault.mask(ucc),
+        "has_session": bool(session),
+        "session_issued_at": kotak_auth.load_session(session).get("issued_at", ""),
+        "sdk_installed": kotak_auth.sdk_installed(),
+    }
+
+
+@router.put("/kotak/setup")
+def kotak_save_setup(req: KotakSetupRequest,
+                     user: CurrentUser = Depends(get_current_user)):
+    consumer_key = req.consumer_key.strip()
+    ucc = req.ucc.strip().upper()
+    mobile = kotak_auth.normalize_mobile(req.mobile)
+    if not consumer_key or not ucc:
+        raise HTTPException(400, "Consumer key and UCC are both required.")
+    if not mobile:
+        raise HTTPException(400, "Enter your 10-digit mobile number registered "
+                                 "with Kotak (with or without +91).")
+    if user.role == "client":
+        try:
+            # Replacing the setup drops any session opened under the old one.
+            user_manager.set_broker_credentials(
+                user.user_id, KOTAK, consumer_key,
+                kotak_auth.pack_identity(mobile, ucc))
+        except credentials_vault.VaultUnavailable:
+            raise HTTPException(
+                503, "Server is not configured to store credentials securely "
+                     "(CREDENTIALS_KEY missing). Contact your admin.")
+    else:
+        try:
+            kotak_auth.save_admin_setup(consumer_key, mobile, ucc)
+        except RuntimeError as exc:
+            raise HTTPException(500, f"Could not write .env: {exc}")
+        config.reload_tokens()
+    return kotak_setup_summary(user)
+
+
+@router.delete("/kotak/setup")
+def kotak_delete_setup(user: CurrentUser = Depends(get_current_user)):
+    """Client: removes their Kotak setup AND session, stopping their bot first
+    (it would otherwise keep trading on a session they just revoked).
+    Admin: logs out only — the .env setup stays; edit .env to remove it."""
+    if user.role == "client":
+        from api import engine_registry
+        engine_registry.stop_engine(user.username)
+        user_manager.clear_broker_credentials(user.user_id, KOTAK)
+    else:
+        kotak_auth.clear_admin_session()
+        config.reload_tokens()
+    return kotak_setup_summary(user)
+
+
+@router.post("/kotak/login")
+def kotak_login(req: KotakLoginRequest,
+                user: CurrentUser = Depends(get_current_user)):
+    consumer_key, mobile, ucc = _kotak_setup(user)
+    if not (consumer_key and mobile and ucc):
+        raise HTTPException(400, "Save your Kotak Neo consumer key, mobile and "
+                                 "UCC first.")
+    res = kotak_auth.login(consumer_key, mobile, ucc, req.totp, req.mpin)
+    if not res["ok"]:
+        raise HTTPException(400, res["error"])
+    who = res.get("user_name") or "user"
+    if user.role == "client":
+        user_manager.set_broker_token(user.user_id, KOTAK, res["session"])
+        return {"ok": True, "message": f"Kotak Neo connected for {who}."}
+    try:
+        kotak_auth.save_admin_session(res["session"])
+    except RuntimeError as exc:
+        raise HTTPException(500, f"Logged in, but could not write .env: {exc}")
+    config.reload_tokens()
+    return {"ok": True, "message": f"Kotak Neo session opened for {who}."}
+
+
+@router.get("/kotak/token-status")
+def kotak_token_status(user: CurrentUser = Depends(get_current_user)):
+    """Same shape as the Upstox/Zerodha token-status endpoints. Polled by the
+    UI, so a missing setup reads as "not connected" rather than an error."""
+    consumer_key, _mobile, _ucc = _kotak_setup(user)
+    session = _kotak_session(user)
+    if not (consumer_key and session):
+        return {"has_token": False}
+    r = kotak_auth.check_session(consumer_key, session)
+    funds = r.get("available_funds")
+    detail = ((f"₹{funds:,.0f} available" if funds is not None else "session live")
+              if r["ok"] else r.get("error"))
+    return {"has_token": True, "valid": r["ok"], "detail": detail}
+
+
 # -- Dhan (manual token, no OAuth; admin-only until a per-client flow exists) - #
 @router.get("/dhan/status")
 def dhan_status(_: CurrentUser = Depends(require_admin)):
@@ -277,14 +400,16 @@ def my_funds(broker: str, user: CurrentUser = Depends(get_current_user)):
             raise HTTPException(
                 400, f"Could not connect to {broker} — token missing or expired.")
         return {"broker": broker, "available_funds": b.available_funds()}
-    _require_broker(broker)
+    if broker != KOTAK:
+        _require_broker(broker)
     token = user_manager.get_broker_token(user.user_id, broker)
     if not token:
         raise HTTPException(400, f"Connect your {broker} account first.")
-    # Zerodha validates the token against the api_key that minted it, so a
-    # client's own app key has to travel with it.
+    # Zerodha validates the token against the api_key that minted it (and a
+    # Kotak session needs its consumer key), so a client's own key travels too.
     api_key, _secret = user_manager.get_broker_credentials(user.user_id, broker)
-    choice = Broker.UPSTOX if broker == "Upstox" else Broker.ZERODHA
+    choice = {"Upstox": Broker.UPSTOX, "Zerodha": Broker.ZERODHA,
+              KOTAK: Broker.KOTAK}[broker]
     b = broker_api.make_broker(Environment.LIVE, choice, access_token=token,
                                api_key=api_key)
     if b.name == "Simulated":

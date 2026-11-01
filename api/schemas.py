@@ -283,6 +283,19 @@ class ZerodhaExchangeRequest(BaseModel):
     request_token: str
 
 
+class KotakSetupRequest(BaseModel):
+    """Kotak Neo account setup. Write-only, like BrokerCredentialsRequest."""
+    consumer_key: str
+    mobile: str
+    ucc: str
+
+
+class KotakLoginRequest(BaseModel):
+    """The two login factors. Used once for the login call and never stored."""
+    totp: str
+    mpin: str
+
+
 class CreateClientRequest(BaseModel):
     username: str
     password: str

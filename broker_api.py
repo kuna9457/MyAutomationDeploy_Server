@@ -8,14 +8,15 @@ place/track orders without knowing which broker is behind it.
       ├── UpstoxBroker      -> sandbox (paper) OR live, via upstox-python-sdk
       ├── DhanBroker        -> live, via dhanhq
       ├── ZerodhaBroker     -> live, via kiteconnect (equity + MCX futures)
-      └── KotakNeoBroker    -> live, via neo-api-client
+      └── KotakNeoBroker    -> live, via kotakneoapi (NSE equity; TOTP+MPIN
+                               session from kotak_auth.py)
 
 Every broker returns the same OrderResult shape, so strategy/engine code is
 broker-agnostic (Immutable Rule #3). Real SDK calls are wrapped in try/except
 and degrade to a clear error rather than crashing the bot.
 
-LIMIT ORDERS: implemented for Simulated, Upstox and Zerodha. Dhan and
-Kotak inherit the BaseBroker default, which degrades a limit request to a
+LIMIT ORDERS: implemented for Simulated, Upstox, Zerodha and Kotak. Dhan
+inherits the BaseBroker default, which degrades a limit request to a
 MARKET order — correct but subject to slippage, which matters for the
 Scalper's 1:1 RR. They are left un-implemented rather than written blind: an
 untested order-placement path is a worse failure than a market fill, since it
@@ -1318,44 +1319,283 @@ class ZerodhaBroker(BaseBroker):
 #  Kotak Neo — live, via neo-api-client
 # --------------------------------------------------------------------------- #
 class KotakNeoBroker(BaseBroker):
+    """Kotak Neo Trade API (`kotakneoapi`, imports as neo_api_client v3).
+
+    SESSION: Kotak has no OAuth token. The account holder logs in from the
+    Broker panel with TOTP + MPIN (kotak_auth.login); the resulting session is
+    stored encrypted (client) or in .env (admin) and handed in here as
+    `access_token`, with the Neo consumer key as `api_key` — the same two
+    slots Zerodha uses, so every caller of make_broker works unchanged.
+
+    SCOPE: NSE cash equity, MIS (intraday) — the same product the other
+    brokers send for equity. MCX futures are REFUSED rather than guessed: a
+    Kotak MCX order needs the exact contract symbol from Kotak's scrip master,
+    and a wrong guess is a real order on the wrong contract (the same rule
+    kite_symbols.py enforces for Zerodha).
+
+    Every method answers None/False/[] on any failure instead of raising, and
+    every order call checks Kotak's own `stat` field: its REST layer returns
+    HTTP 200 with an error body, so "no exception" never means "accepted".
+    """
     name = "Kotak Neo"
 
-    def __init__(self):
+    EXCHANGE_SEGMENT = "nse_cm"
+    PRODUCT = "MIS"
+
+    def __init__(self, access_token: str = "", api_key: str = ""):
+        # Caller-supplied (a client's own session + consumer key) wins over the
+        # admin's .env — same precedence as ZerodhaBroker.
+        self.session = access_token
+        self.consumer_key = api_key
         self._client = None
 
+    # -- session ------------------------------------------------------------- #
     def connect(self) -> bool:
-        if not config.has_kotak():
+        import kotak_auth
+        session = self.session or kotak_auth.decode_session(config.KOTAK_NEO_SESSION)
+        consumer_key = self.consumer_key or config.KOTAK_NEO_CONSUMER_KEY
+        if not (session and consumer_key):
             return False
         try:
-            from neo_api_client import NeoAPI  # type: ignore
-            self._client = NeoAPI(
-                access_token=config.KOTAK_NEO_ACCESS_TOKEN,
-                environment="prod",
-            )
+            client = kotak_auth.client_from_session(consumer_key, session)
+            if client is None:
+                print("[KotakNeoBroker] connect failed: stored session is incomplete")
+                return False
+            # Validate up front — same reasoning as Upstox/Zerodha: a session
+            # that died overnight must be caught here, not on the first order.
+            resp = client.limits()
+            if not kotak_auth.is_ok(resp):
+                print(f"[KotakNeoBroker] connect failed: "
+                      f"{kotak_auth.error_text(resp, 'session rejected')}")
+                return False
+            self._client = client
+            print("[KotakNeoBroker] live session OK")
             return True
         except Exception as exc:
             print(f"[KotakNeoBroker] connect failed: {exc}")
             return False
 
-    def place_market_order(self, instrument, side, quantity, ref_price=0.0):
+    # -- symbols -------------------------------------------------------------- #
+    @staticmethod
+    def _trading_symbol(instrument: Instrument) -> Optional[str]:
+        """Kotak's pTrdSymbol, or None when this instrument isn't supported.
+        NSE equity is '<SYMBOL>-EQ' (e.g. RELIANCE-EQ, M&M-EQ)."""
+        if instrument.segment != Segment.EQUITY:
+            return None
+        return f"{instrument.symbol}-EQ"
+
+    def _unsupported(self, instrument: Instrument) -> Optional[OrderResult]:
+        if self._trading_symbol(instrument) is None:
+            return OrderResult(
+                False, "", self.name,
+                message=(f"Kotak Neo: {instrument.symbol} ({instrument.segment.value}) "
+                         "is not supported — only NSE cash equity is wired up. "
+                         "No order was sent."))
+        return None
+
+    @staticmethod
+    def _px(price: float, instrument: Instrument) -> str:
+        """Price/trigger on the instrument's tick grid, as Kotak's string."""
+        tick = float(instrument.tick_size or 0.05)
+        steps = round(float(price) / tick)
+        return f"{steps * tick:.2f}"
+
+    # -- orders --------------------------------------------------------------- #
+    def _place(self, instrument, side, quantity, order_type: str,
+               price: float, ref_price: float,
+               trigger_price: float = 0.0) -> OrderResult:
+        """`order_type` is Kotak's own code: MKT, L or SL-M."""
+        import kotak_auth
         if self._client is None:
             return OrderResult(False, "", self.name, message="Not connected")
+        refused = self._unsupported(instrument)
+        if refused is not None:
+            return refused
         try:
-            exchange = "mcx" if instrument.segment == Segment.MCX else "nse_cm"
             resp = self._client.place_order(
-                exchange_segment=exchange,
-                product="MIS",
-                price="0",
-                order_type="MKT",
-                quantity=str(quantity),
+                exchange_segment=self.EXCHANGE_SEGMENT,
+                product=self.PRODUCT,
+                price=self._px(price, instrument) if order_type == "L" else "0",
+                order_type=order_type,
+                quantity=str(int(quantity)),
                 validity="DAY",
-                trading_symbol=instrument.symbol,
+                trading_symbol=self._trading_symbol(instrument),
                 transaction_type="B" if side == "BUY" else "S",
+                amo="NO",
+                disclosed_quantity="0",
+                trigger_price=(self._px(trigger_price, instrument)
+                               if order_type == "SL-M" else "0"),
             )
-            oid = str(resp.get("nOrdNo", "KOTAK"))
-            return OrderResult(True, oid, self.name, ref_price, quantity, "live")
         except Exception as exc:
             return OrderResult(False, "", self.name, message=str(exc))
+        oid = str(resp.get("nOrdNo") or "") if isinstance(resp, dict) else ""
+        if not (kotak_auth.is_ok(resp) and oid):
+            return OrderResult(False, "", self.name,
+                               message=kotak_auth.error_text(resp, "order rejected"))
+        # Like every other broker here: an order id, not a fill. The real
+        # price is read back afterwards by confirm_fill().
+        fill = price if order_type == "L" else ref_price
+        return OrderResult(True, oid, self.name, fill, int(quantity),
+                           f"live {order_type}")
+
+    def place_market_order(self, instrument, side, quantity, ref_price=0.0):
+        return self._place(instrument, side, quantity, "MKT", 0.0, ref_price)
+
+    def place_limit_order(self, instrument, side, quantity, limit_price,
+                          ref_price=0.0):
+        return self._place(instrument, side, quantity, "L", limit_price,
+                           ref_price)
+
+    # -- fills ---------------------------------------------------------------- #
+    def _day_trades(self) -> list[dict]:
+        """Today's fills (Kotak's trade book). Raises on an unreadable answer,
+        so poll_fill treats it as "no answer yet" rather than "no fills"."""
+        import kotak_auth
+        resp = self._client.trade_report()
+        if not kotak_auth.is_ok(resp):
+            raise RuntimeError(kotak_auth.error_text(resp))
+        return [t for t in (resp.get("data") or []) if isinstance(t, dict)]
+
+    def confirm_fill(self, order_id, quantity, timeout=2.5):
+        if self._client is None or not order_id:
+            return None
+
+        def fetch():
+            return vwap_of_fills(
+                (t.get("avgPrc"), t.get("fldQty")) for t in self._day_trades()
+                if str(t.get("nOrdNo")) == str(order_id))
+
+        return poll_fill(fetch, quantity, timeout)
+
+    def find_exit_fill(self, instrument, exit_side):
+        if self._client is None:
+            return None
+        symbol = self._trading_symbol(instrument)
+        if symbol is None:
+            return None
+        want = "B" if exit_side == "BUY" else "S"
+        try:
+            rows = [t for t in self._day_trades()
+                    if t.get("trdSym") == symbol
+                    and str(t.get("trnsTp", "")).upper() == want]
+            if not rows:
+                return None
+            # hsUpTm is "YYYY/MM/DD HH:MM:SS" — sorts as text.
+            rows.sort(key=lambda t: str(t.get("hsUpTm") or t.get("flTm") or ""))
+            last = rows[-1].get("nOrdNo")
+            got = vwap_of_fills((t.get("avgPrc"), t.get("fldQty"))
+                                for t in rows if t.get("nOrdNo") == last)
+            return got[0] if got else None
+        except Exception:
+            return None
+
+    # -- account -------------------------------------------------------------- #
+    def available_funds(self) -> Optional[float]:
+        import kotak_auth
+        if self._client is None:
+            return None
+        try:
+            resp = self._client.limits()
+            if not kotak_auth.is_ok(resp):
+                return None
+            net = resp.get("Net")
+            return float(net) if net not in (None, "") else None
+        except Exception:
+            return None
+
+    def get_position(self, instrument: Instrument) -> Optional[dict]:
+        """Answers ONLY the question the engine's close path depends on: "has
+        this position already been flattened at the broker?" (see
+        engine._finalize_close).
+
+        Returns {"quantity": 0, ...} when Kotak shows the symbol TRADED today
+        and net flat — the case where our resting SL-M fired first and a
+        second square-off would open a fresh, naked position. Returns None in
+        every other case, including a non-flat position: Kotak's positions
+        call carries no LTP, so there is no honest live P&L to report, and the
+        engine then keeps using its own bookkeeping exactly as for a broker
+        that doesn't implement this. A missing row is also None (unknown), not
+        "flat" — treating an unlisted position as closed would skip a real exit.
+        """
+        if self._client is None:
+            return None
+        symbol = self._trading_symbol(instrument)
+        if symbol is None:
+            return None
+        try:
+            import kotak_auth
+            resp = self._client.positions()
+            if not kotak_auth.is_ok(resp):
+                return None
+            buy = sell = 0
+            seen = False
+            for p in resp.get("data") or []:
+                if (not isinstance(p, dict) or p.get("trdSym") != symbol
+                        or p.get("exSeg") != self.EXCHANGE_SEGMENT):
+                    continue
+                seen = True
+                buy += int(float(p.get("cfBuyQty") or 0)) + int(float(p.get("flBuyQty") or 0))
+                sell += int(float(p.get("cfSellQty") or 0)) + int(float(p.get("flSellQty") or 0))
+            if seen and buy > 0 and buy == sell:
+                return {"quantity": 0, "average_price": 0.0,
+                        "last_price": 0.0, "pnl": 0.0}
+            return None
+        except Exception:
+            return None
+
+    # -- broker-side protection ---------------------------------------------- #
+    def place_oco_exit(self, instrument, side, quantity, stop_loss, target,
+                       ref_price) -> tuple[bool, str, str]:
+        """A real resting SL-M on the exit side — the STOP only, for the same
+        reason as Upstox/Zerodha MIS: a second resting target order would be
+        an orphan leg that opens a naked position if the bot is down when the
+        stop fills. The target stays with the engine's polling."""
+        if self._client is None:
+            return False, "", "Not connected"
+        exit_side = "SELL" if side == "BUY" else "BUY"
+        res = self._place(instrument, exit_side, int(quantity), "SL-M",
+                          0.0, ref_price, trigger_price=stop_loss)
+        if not res.ok or not res.order_id:
+            return False, "", res.message or "SL-M rejected"
+        return True, _prot_encode(PROT_ORDER, res.order_id), ""
+
+    def modify_oco_exit(self, instrument, side, quantity, stop_loss, target,
+                        ref_price, protection_id) -> tuple[bool, str, str]:
+        """Amend the resting SL-M's trigger in place (same order id), so the
+        position is never momentarily unprotected. On failure the OLD stop
+        stays armed."""
+        import kotak_auth
+        if self._client is None:
+            return False, protection_id, "Not connected"
+        _kind, raw_id = _prot_decode(protection_id)
+        if not raw_id:
+            return False, protection_id, "no protective order to modify"
+        try:
+            resp = self._client.modify_order(
+                order_id=raw_id, price="0", order_type="SL-M",
+                quantity=str(int(quantity)), validity="DAY",
+                trigger_price=self._px(stop_loss, instrument),
+                disclosed_quantity="0", amo="NO")
+        except Exception as exc:
+            return False, protection_id, str(exc)
+        if not kotak_auth.is_ok(resp):
+            return False, protection_id, kotak_auth.error_text(resp, "modify rejected")
+        return True, protection_id, ""
+
+    def cancel_oco_exit(self, protection_id: str) -> bool:
+        import kotak_auth
+        if self._client is None:
+            return False
+        _kind, raw_id = _prot_decode(protection_id)
+        if not raw_id:
+            return False
+        try:
+            # Already-triggered (stCode 1021, "order is completed") is the
+            # common, harmless failure; the engine's flat-check (get_position)
+            # is what prevents a double exit.
+            return kotak_auth.is_ok(self._client.cancel_order(order_id=raw_id))
+        except Exception:
+            return False
 
 
 # --------------------------------------------------------------------------- #
@@ -1386,7 +1626,8 @@ def make_broker(environment: Environment, broker_choice: Broker,
         Broker.DHAN: DhanBroker,
         Broker.ZERODHA: lambda: ZerodhaBroker(access_token=access_token,
                                               api_key=api_key),
-        Broker.KOTAK: KotakNeoBroker,
+        Broker.KOTAK: lambda: KotakNeoBroker(access_token=access_token,
+                                             api_key=api_key),
     }
     factory = mapping.get(broker_choice)
     if factory:
@@ -1470,16 +1711,22 @@ def check_broker_status() -> dict[str, dict]:
     else:
         status["Zerodha"] = {"ok": None, "detail": "API key/token not set."}
 
-    # Kotak Neo — connect() here is a bare access-token wrapper, not a real
-    # login/session flow (see README §5), so it cannot be trusted to prove
-    # anything either way. Reported as a distinct, explicit "not ready" rather
-    # than attempting a call that would misrepresent readiness.
+    # Kotak Neo — a limits() call on the session opened by the Broker panel's
+    # TOTP + MPIN login (kotak_auth.py). Read-only.
     if config.has_kotak():
+        import kotak_auth
+        r = kotak_auth.check_session(
+            config.KOTAK_NEO_CONSUMER_KEY,
+            kotak_auth.decode_session(config.KOTAK_NEO_SESSION))
+        funds = r.get("available_funds")
         status["Kotak Neo"] = {
-            "ok": False,
-            "detail": "Not wired up yet — connect() needs a real login/OTP "
-                     "session, not just an access token. See README §5.",
+            "ok": bool(r["ok"]),
+            "detail": ((f"live — ₹{funds:,.0f} available" if funds is not None
+                        else "live") if r["ok"] else r.get("error", "invalid session")),
         }
+    elif config.KOTAK_NEO_CONSUMER_KEY:
+        status["Kotak Neo"] = {"ok": False,
+                               "detail": "Set up, not logged in today."}
     else:
         status["Kotak Neo"] = {"ok": None, "detail": "Not configured."}
 

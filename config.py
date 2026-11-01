@@ -203,9 +203,17 @@ ZERODHA_API_KEY = _env("ZERODHA_API_KEY")
 ZERODHA_API_SECRET = _env("ZERODHA_API_SECRET")
 ZERODHA_ACCESS_TOKEN = _env("ZERODHA_ACCESS_TOKEN")
 
+# Kotak Neo (Trade API v2, TOTP + MPIN — see kotak_auth.py). The consumer key
+# is the token from Neo app -> More -> Trade API; MOBILE/UCC identify the
+# account. KOTAK_NEO_SESSION is the DAILY trade session written by the admin
+# Broker panel's "Log in" (base64 JSON) — like ZERODHA_ACCESS_TOKEN, refreshed
+# each trading day. Neither the TOTP nor the MPIN is ever stored.
 KOTAK_NEO_CONSUMER_KEY = _env("KOTAK_NEO_CONSUMER_KEY")
-KOTAK_NEO_CONSUMER_SECRET = _env("KOTAK_NEO_CONSUMER_SECRET")
-KOTAK_NEO_ACCESS_TOKEN = _env("KOTAK_NEO_ACCESS_TOKEN")
+KOTAK_NEO_CONSUMER_SECRET = _env("KOTAK_NEO_CONSUMER_SECRET")  # legacy, unused
+KOTAK_NEO_ACCESS_TOKEN = _env("KOTAK_NEO_ACCESS_TOKEN")        # legacy, unused
+KOTAK_NEO_MOBILE = _env("KOTAK_NEO_MOBILE")
+KOTAK_NEO_UCC = _env("KOTAK_NEO_UCC")
+KOTAK_NEO_SESSION = _env("KOTAK_NEO_SESSION")
 
 try:
     TOTAL_CAPITAL = float(_env("TOTAL_CAPITAL", "100000") or "100000")
@@ -1581,7 +1589,10 @@ def has_zerodha() -> bool:
 
 
 def has_kotak() -> bool:
-    return bool(KOTAK_NEO_ACCESS_TOKEN)
+    """The admin's Kotak Neo setup is saved AND a session has been opened.
+    Whether that session is still alive is a separate, network question —
+    see kotak_auth.check_session."""
+    return bool(KOTAK_NEO_CONSUMER_KEY and KOTAK_NEO_SESSION)
 
 
 def reload_tokens() -> None:
@@ -1593,7 +1604,8 @@ def reload_tokens() -> None:
     global UPSTOX_SANDBOX_TOKEN, UPSTOX_LIVE_ACCESS_TOKEN, UPSTOX_LIVE_API_KEY
     global UPSTOX_LIVE_SECRET, DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN
     global ZERODHA_API_KEY, ZERODHA_API_SECRET, ZERODHA_ACCESS_TOKEN
-    global KOTAK_NEO_ACCESS_TOKEN
+    global KOTAK_NEO_ACCESS_TOKEN, KOTAK_NEO_CONSUMER_KEY, KOTAK_NEO_MOBILE
+    global KOTAK_NEO_UCC, KOTAK_NEO_SESSION
     global OPENROUTER_API_KEY, OPENROUTER_MODEL, GEMINI_API_KEY, GEMINI_MODEL
     global AI_AUDITOR_PROVIDER
     try:
@@ -1611,6 +1623,10 @@ def reload_tokens() -> None:
     ZERODHA_API_SECRET = _env("ZERODHA_API_SECRET")
     ZERODHA_ACCESS_TOKEN = _env("ZERODHA_ACCESS_TOKEN")
     KOTAK_NEO_ACCESS_TOKEN = _env("KOTAK_NEO_ACCESS_TOKEN")
+    KOTAK_NEO_CONSUMER_KEY = _env("KOTAK_NEO_CONSUMER_KEY")
+    KOTAK_NEO_MOBILE = _env("KOTAK_NEO_MOBILE")
+    KOTAK_NEO_UCC = _env("KOTAK_NEO_UCC")
+    KOTAK_NEO_SESSION = _env("KOTAK_NEO_SESSION")
     AI_AUDITOR_PROVIDER = _env("AI_AUDITOR_PROVIDER", "openrouter")
     OPENROUTER_API_KEY = _env("OPENROUTER_API_KEY")
     OPENROUTER_MODEL = _env("OPENROUTER_MODEL", "")

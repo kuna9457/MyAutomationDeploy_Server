@@ -276,10 +276,10 @@ def clients_overview():
             # Booleans only — you can see who is set up without any endpoint
             # ever carrying a key, secret or token (list_users strips those).
             "broker_connected": sorted(
-                b for b in ("Upstox", "Zerodha")
+                b for b in ("Upstox", "Zerodha", "Kotak Neo")
                 if user_manager.credential_summary(client["user_id"], b)["has_token"]),
             "credentials_configured": sorted(
-                b for b in ("Upstox", "Zerodha")
+                b for b in ("Upstox", "Zerodha", "Kotak Neo")
                 if user_manager.credential_summary(client["user_id"], b)["configured"]),
         })
     return rows

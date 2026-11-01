@@ -109,10 +109,11 @@ _db = DBManager()
 
 _BROKER_LABELS = {"Upstox": Broker.UPSTOX, "Dhan": Broker.DHAN,
                   "Zerodha": Broker.ZERODHA, "Kotak Neo": Broker.KOTAK}
-# Only brokers with a per-client OAuth token flow wired up (api/routers/broker.py)
-# can be used by a CLIENT for Live trading. Dhan/Kotak are admin-only until
-# their own per-client credential flow exists (frontend_migration_plan.md §8).
-_CLIENT_LIVE_BROKERS = {"Upstox", "Zerodha"}
+# Only brokers with a per-client login flow wired up (api/routers/broker.py)
+# can be used by a CLIENT for Live trading: Upstox/Zerodha (OAuth) and Kotak
+# Neo (TOTP + MPIN). Dhan is admin-only until its own per-client credential
+# flow exists (frontend_migration_plan.md §8).
+_CLIENT_LIVE_BROKERS = {"Upstox", "Zerodha", "Kotak Neo"}
 
 #: Notional capital an auto-started client runs on in PAPER when they have no
 #: allocation of their own. Paper risks nothing real, so a stand-in is fine
@@ -129,6 +130,10 @@ def _token_is_live(broker: str, token: str, api_key: str) -> bool:
         if broker == "Upstox":
             import upstox_auth
             res = upstox_auth.check_token(token)
+        elif broker == "Kotak Neo":
+            # `token` is the stored session, `api_key` the consumer key.
+            import kotak_auth
+            res = kotak_auth.check_session(api_key, token)
         else:
             import kite_auth
             res = kite_auth.check_token(token, api_key)
@@ -225,7 +230,9 @@ def _client_broker(user_id: str) -> tuple[str, str, str]:
     same three checks a client's own Start Bot makes, so an auto-start can
     never get further than a manual one would.
     """
-    for name in sorted(_CLIENT_LIVE_BROKERS):
+    # Upstox, Zerodha first exactly as before; Kotak Neo (added later) last,
+    # so a client already trading on one of those keeps the same broker.
+    for name in ("Upstox", "Zerodha", "Kotak Neo"):
         cred_key, cred_secret = user_manager.get_broker_credentials(user_id, name)
         if not (cred_key and cred_secret):
             continue
@@ -392,8 +399,10 @@ def start_bot(req: StartBotRequest, user: CurrentUser = Depends(get_current_user
                 user.user_id, req.broker)
             if not (cred_key and cred_secret):
                 raise HTTPException(
-                    400, f"Add your {req.broker} API key and secret first "
-                         "(Broker Credentials panel).")
+                    400, ("Save your Kotak Neo consumer key, mobile and UCC "
+                          "first (Kotak Neo panel)." if req.broker == "Kotak Neo"
+                          else f"Add your {req.broker} API key and secret first "
+                               "(Broker Credentials panel)."))
             access_token = user_manager.get_broker_token(user.user_id, req.broker)
             if not access_token:
                 raise HTTPException(

@@ -59,7 +59,8 @@ def _secret_values() -> list[str]:
                  "UPSTOX_LIVE_API_KEY", "UPSTOX_LIVE_SECRET",
                  "DHAN_CLIENT_ID", "DHAN_ACCESS_TOKEN",
                  "ZERODHA_API_KEY", "ZERODHA_API_SECRET", "ZERODHA_ACCESS_TOKEN",
-                 "KOTAK_NEO_ACCESS_TOKEN", "MONGO_URI",
+                 "KOTAK_NEO_ACCESS_TOKEN", "KOTAK_NEO_CONSUMER_KEY",
+                 "KOTAK_NEO_SESSION", "KOTAK_NEO_MOBILE", "MONGO_URI",
                  "OPENROUTER_API_KEY", "GEMINI_API_KEY"):
         val = getattr(config, name, "") or ""
         # Short values would false-positive against ordinary text.
