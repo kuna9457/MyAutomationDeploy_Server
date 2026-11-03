@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 import commission
 import commission_notify
+import service_fees
 from api.auth import CurrentUser, get_current_user, require_admin
 
 router = APIRouter(prefix="/commission", tags=["commission"])
@@ -38,6 +39,13 @@ class SettingsRequest(BaseModel):
     upi_id: str
     payee_name: str = ""
     environment: Literal["Live", "Paper"] = "Live"
+
+
+class ServicePlanRequest(BaseModel):
+    server_fee: float = Field(0, ge=0, le=service_fees.MAX_FEE)
+    maintenance_fee: float = Field(0, ge=0, le=service_fees.MAX_FEE)
+    #: Billing anchor (YYYY-MM-DD). Blank = see service_fees.set_plan.
+    start_date: str = ""
 
 
 class StatusRequest(BaseModel):
@@ -71,6 +79,16 @@ def mark_my_invoice_paid(week_start: str, req: MarkPaidRequest,
     return row
 
 
+@router.post("/me/service/{period_start}/paid")
+def mark_my_service_paid(period_start: str, req: MarkPaidRequest,
+                         user: CurrentUser = Depends(get_current_user)):
+    """A monthly server + maintenance invoice — scoped to the caller."""
+    row = _run(service_fees.mark_paid, user.username, period_start,
+               req.reference)
+    commission_notify.notify_paid(row)
+    return row
+
+
 # -- admin ----------------------------------------------------------------------- #
 @router.get("/admin/overview")
 def overview(_: CurrentUser = Depends(require_admin)):
@@ -93,3 +111,17 @@ def put_rate(username: str, req: RateRequest,
 def put_invoice_status(username: str, week_start: str, req: StatusRequest,
                        _: CurrentUser = Depends(require_admin)):
     return _run(commission.admin_set_status, username, week_start, req.status)
+
+
+@router.put("/admin/clients/{username}/service-plan")
+def put_service_plan(username: str, req: ServicePlanRequest,
+                     _: CurrentUser = Depends(require_admin)):
+    return _run(service_fees.set_plan, username, req.server_fee,
+                req.maintenance_fee, req.start_date)
+
+
+@router.put("/admin/clients/{username}/service/{period_start}")
+def put_service_status(username: str, period_start: str, req: StatusRequest,
+                       _: CurrentUser = Depends(require_admin)):
+    return _run(service_fees.admin_set_status, username, period_start,
+                req.status)

@@ -489,10 +489,13 @@ def _statement(username: str, user: dict, cfg: dict, ledger: _Ledger) -> dict:
 
 
 def client_view(username: str) -> dict:
-    """Everything one client's own Commission tab shows."""
+    """Everything one client's own Commission tab shows — the weekly profit
+    share and, under `service`, the monthly server + maintenance charges."""
+    import service_fees
     cfg = settings()
-    out = _statement(username, user_manager.get_user(username) or {}, cfg,
-                     _Ledger())
+    user = user_manager.get_user(username) or {}
+    out = _statement(username, user, cfg, _Ledger())
+    out["service"] = service_fees.statement(username, user, cfg)
     out.update(upi_id=cfg["upi_id"], payee_name=cfg["payee_name"],
                environment=cfg["environment"])
     return out
@@ -500,17 +503,25 @@ def client_view(username: str) -> dict:
 
 def admin_overview() -> dict:
     """Every client's statement, from one trade read per environment."""
+    import service_fees
     cfg = settings()
     ledger = _Ledger()
     clients = []
     for user in user_manager.list_users(role="client"):
         row = _statement(user["username"], user, cfg, ledger)
+        row["service"] = service_fees.statement(user["username"], user, cfg)
         row["display_name"] = user.get("display_name") or user["username"]
         row["account_status"] = user.get("status", "active")
         clients.append(row)
     payments = sorted(
         ({**inv, "display_name": c["display_name"]}
          for c in clients for inv in c["invoices"]
+         if inv["status"] in (PAID, VERIFIED)),
+        key=lambda i: i.get("paid_at") or i.get("verified_at") or "",
+        reverse=True)
+    service_payments = sorted(
+        ({**inv, "display_name": c["display_name"]}
+         for c in clients for inv in c["service"]["invoices"]
          if inv["status"] in (PAID, VERIFIED)),
         key=lambda i: i.get("paid_at") or i.get("verified_at") or "",
         reverse=True)
@@ -522,5 +533,10 @@ def admin_overview() -> dict:
         "ledger_shared": _ledger_is_shared(),
         "totals": {k: round(sum(c[k] for c in clients), 2)
                    for k in ("total_due", "total_paid", "total_unverified")},
+        #: Monthly server + maintenance charges, kept apart from commission.
+        "service_payments": service_payments,
+        "service_totals": {k: round(sum(c["service"][k] for c in clients), 2)
+                           for k in ("total_due", "total_paid",
+                                     "total_unverified")},
         "clients": clients,
     }

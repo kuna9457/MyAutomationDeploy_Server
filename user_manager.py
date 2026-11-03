@@ -224,6 +224,15 @@ def set_commission(user_id: str, pct: float, effective_from: str) -> Optional[di
                                      "commission_from": effective_from}))
 
 
+def set_service_plan(user_id: str, server_fee: float, maintenance_fee: float,
+                     start_date: str) -> Optional[dict]:
+    """Monthly server + maintenance fees and the date billing is anchored to.
+    Validation and every rule about it live in service_fees.py."""
+    return _public(_update(user_id, {"service_server_fee": float(server_fee),
+                                     "service_maintenance_fee": float(maintenance_fee),
+                                     "service_from": start_date}))
+
+
 # -- email ---------------------------------------------------------------------- #
 def set_email(user_id: str, email: str) -> Optional[dict]:
     """Set (or clear, with "") the address reset codes are sent to."""

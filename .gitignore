@@ -171,3 +171,7 @@ data/
 
 # Ignore frontend folder
 frontend/
+
+# Local Phase 1 study and runtime logs
+analysis/phase1_study/
+logs/

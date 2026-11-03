@@ -7,12 +7,13 @@ thin read over config.py / strategy.py / watchlists.py — no new logic.
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel
 
 import admin_config
 import config
 import strategy
 import watchlists
-from api.auth import get_current_user
+from api.auth import CurrentUser, get_current_user
 from api.schemas import WatchlistSaveRequest
 from config import Mode, Segment
 
@@ -197,3 +198,56 @@ def save_watchlist(req: WatchlistSaveRequest):
 def delete_watchlist(name: str):
     ok = watchlists.delete(name)
     return {"ok": ok}
+
+
+# --------------------------------------------------------------------------- #
+#  The CLIENT's own candlestick-pattern choice (client_patterns.py)
+# --------------------------------------------------------------------------- #
+class MyPatternsRequest(BaseModel):
+    enabled: bool = False
+    allowed: list[str] = []
+
+
+def _patterns_available() -> bool:
+    """Whether the run admin set up uses a candlestick strategy — the only kind
+    this choice can affect. Answered as a yes/no so the strategy itself is
+    never named to the client."""
+    import client_patterns
+    import client_run
+    try:
+        return any(client_run.mode_config(m).strategy_key
+                   in client_patterns.CANDLESTICK_STRATEGIES
+                   for m in client_run.available_modes())
+    except Exception:
+        return False
+
+
+def _my_patterns_body(username: str) -> dict:
+    import client_patterns
+    import pattern_config
+    rules = client_patterns.get(username)
+    return {
+        "available": _patterns_available(),
+        "catalogue": list(pattern_config.PATTERN_CATALOGUE),
+        "enabled": rules.enabled,
+        "allowed": rules.allowed,
+    }
+
+
+@router.get("/my-patterns")
+def get_my_patterns(user: CurrentUser = Depends(get_current_user)):
+    """This account's pattern choice plus the patterns that can be picked."""
+    return _my_patterns_body(user.username)
+
+
+@router.put("/my-patterns")
+def set_my_patterns(req: MyPatternsRequest,
+                    user: CurrentUser = Depends(get_current_user)):
+    """Save this account's pattern choice. Takes effect on the next signal,
+    including on a running bot; it only ever skips new entries."""
+    import client_patterns
+    import pattern_config
+    client_patterns.set_rules(
+        user.username,
+        pattern_config.PatternRules(enabled=req.enabled, allowed=req.allowed))
+    return _my_patterns_body(user.username)

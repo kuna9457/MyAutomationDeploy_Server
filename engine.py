@@ -25,6 +25,7 @@ from typing import Optional
 
 import time as _time
 
+import client_patterns
 import config
 import exit_manager
 import mcx_rollover
@@ -237,6 +238,16 @@ class TradingEngine:
         if min_stop_pct and min_stop_pct > 0:
             params = replace(params, min_stop_pct=float(min_stop_pct))
         self.params = params
+        # The raw overrides this run was asked for (0 = strategy's own), kept so
+        # the fleet broadcast can be started with EXACTLY this run's inputs
+        # (fleet_broadcast.config_from_engine). Read-only; nothing here uses it.
+        self.run_overrides = {
+            "risk_reward": float(risk_reward or 0.0),
+            "min_score": float(min_score or 0.0),
+            "trail_atr_mult": float(trail_atr_mult or 0.0),
+            "max_stop_pct": float(max_stop_pct or 0.0),
+            "min_stop_pct": float(min_stop_pct or 0.0),
+        }
         # Rebind the strategy to the overridden params so the SIGNAL FUNCTION
         # sees them too. run_strategy() evaluates against `sd.params`, not
         # this class's — and the score gate lives INSIDE the signal function
@@ -840,6 +851,17 @@ class TradingEngine:
         # SL/TP/time-exit either way — this only blocks OPENING new risk once
         # today's loss/trade-count ceiling is hit.
         if getattr(self, "_live_halt_reason", None):
+            return False
+        # The CLIENT's own candlestick-pattern choice (client_patterns.py).
+        # Entry-side only and inert unless this account switched it on: it can
+        # skip a new entry, never resize one or touch an open position. The log
+        # line names no pattern — clients are not shown signal reasons.
+        if not client_patterns.allows(self.user_id,
+                                      getattr(self.strategy, "key", ""),
+                                      sig.reason):
+            self._log_skip(inst.symbol, ev.bar_ts,
+                           f"{inst.symbol}: signal skipped — not one of your "
+                           f"selected candlestick patterns.")
             return False
 
         lev = config.max_leverage_for(inst.segment, self.params)

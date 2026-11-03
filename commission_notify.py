@@ -81,7 +81,53 @@ def _details(inv: dict) -> str:
     )
 
 
+def _is_service(inv: dict) -> bool:
+    return inv.get("kind") == "service"
+
+
+def _service_details(inv: dict) -> str:
+    period = _week({"week_start": inv.get("period_start", ""),
+                    "week_end": inv.get("period_end", "")})
+    return (
+        f"    Period:            {period}\n"
+        f"    Server fee:        {_money(inv.get('server_fee', 0))}\n"
+        f"    Maintenance fee:   {_money(inv.get('maintenance_fee', 0))}\n"
+        f"    Amount paid:       {_money(inv.get('amount', 0))}\n"
+        f"    UPI reference:     {inv.get('paid_ref') or '-'}\n"
+        f"    Marked paid on:    {_when(inv.get('paid_at', ''))}\n"
+    )
+
+
+def _service_client_message(inv: dict, display_name: str) -> tuple[str, str]:
+    brand = _brand()
+    subject = (f"Payment received: monthly server & maintenance to {brand} "
+               f"({_money(inv.get('amount', 0))})")
+    body = (
+        f"Hello {display_name or inv['username']},\n\n"
+        f"Thank you. Your monthly server & maintenance payment to {brand} has "
+        f"been recorded.\n\n{_service_details(inv)}\n"
+        f"We will match it against our bank statement; you don't need to do "
+        f"anything else.\n\n- {brand}\n"
+    )
+    return subject, body
+
+
+def _service_admin_message(inv: dict, display_name: str) -> tuple[str, str]:
+    who = f"{display_name} ({inv['username']})" if display_name else inv["username"]
+    subject = (f"Monthly charges paid: {who} - {_money(inv.get('amount', 0))} "
+               f"from {inv.get('period_start', '')}")
+    body = (
+        f"{who} has marked a monthly server & maintenance invoice as paid.\n\n"
+        f"{_service_details(inv)}\n"
+        f"Check the UPI reference against your bank statement, then press "
+        f"'Received' on the admin Commission tab to verify it.\n"
+    )
+    return subject, body
+
+
 def client_message(inv: dict, display_name: str) -> tuple[str, str]:
+    if _is_service(inv):
+        return _service_client_message(inv, display_name)
     brand = _brand()
     subject = (f"Payment received: {inv.get('pct', 0):g}% commission to {brand} "
                f"({_money(inv.get('amount', 0))})")
@@ -99,6 +145,8 @@ def client_message(inv: dict, display_name: str) -> tuple[str, str]:
 
 
 def admin_message(inv: dict, display_name: str) -> tuple[str, str]:
+    if _is_service(inv):
+        return _service_admin_message(inv, display_name)
     who = f"{display_name} ({inv['username']})" if display_name else inv["username"]
     subject = (f"Commission paid: {who} - {_money(inv.get('amount', 0))} "
                f"for week of {inv.get('week_start', '')}")

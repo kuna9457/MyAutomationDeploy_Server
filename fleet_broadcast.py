@@ -300,6 +300,36 @@ def resolve_run(cfg: BroadcastConfig):
     return strategy, params, instruments, rules, poll
 
 
+def config_from_engine(engine) -> BroadcastConfig:
+    """The broadcast that decides EXACTLY what this running engine decides.
+
+    Copies what the engine was started with — environment, mode, strategy,
+    instruments, MCX lots, RR, score, exit style, trail, stop band and
+    square-off — and nothing account-specific: no broker, no capital, no risk
+    limits (every node sizes on its own account, Rule #9). The raw overrides
+    are used, not the resolved params, so resolve_run() rebuilds the same
+    params by the same path the engine took.
+    """
+    ov = dict(getattr(engine, "run_overrides", {}) or {})
+    symbols = [i.symbol for i in engine.instruments]
+    return BroadcastConfig(
+        environment=engine.environment.value,
+        mode=engine.mode.value,
+        strategy_key=engine.strategy.key,
+        symbols=symbols,
+        mcx_lots={s: int(n) for s, n in (engine.mcx_lots or {}).items()
+                  if s in symbols},
+        risk_reward=float(ov.get("risk_reward", 0.0)),
+        min_score=float(ov.get("min_score", 0.0)),
+        square_off_time=engine.square_off_time or "",
+        square_off_enabled=bool(engine.square_off_enabled),
+        exit_style=engine.exit_style or "strategy",
+        trail_atr_mult=float(ov.get("trail_atr_mult", 0.0)),
+        max_stop_pct=float(ov.get("max_stop_pct", 0.0)),
+        min_stop_pct=float(ov.get("min_stop_pct", 0.0)),
+    )
+
+
 def feed_token() -> str:
     """The market-data token — the admin's, exactly as TradingEngine._feed_token
     reads it, so the broadcast shares the admin's socket instead of asking the

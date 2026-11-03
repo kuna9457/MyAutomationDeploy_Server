@@ -217,9 +217,13 @@ def delete_client(user_id: str, delete_data: bool = True):
         for env in (Environment.PAPER, Environment.LIVE):
             out["trades_removed"] += _db.reset_environment(
                 env, user_id=username)["trades_removed"]
-        out["invoices_removed"] = commission.delete_client_invoices(username)
+        import service_fees
+        out["invoices_removed"] = (commission.delete_client_invoices(username)
+                                   + service_fees.delete_client_invoices(username))
     import risk_manager
     risk_manager.forget(username)
+    import client_patterns
+    client_patterns.forget(username)
     if not user_manager.delete_user(user_id):
         raise HTTPException(404, "Client not found.")
     print(f"[admin] deleted client '{username}': {out}")

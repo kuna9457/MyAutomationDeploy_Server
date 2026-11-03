@@ -51,6 +51,8 @@ def world(monkeypatch):
     monkeypatch.setattr(commission, "delete_client_invoices",
                         lambda u: invoices.append(u) or 2)
     monkeypatch.setattr(risk_manager, "forget", lambda u: None)
+    import client_patterns
+    monkeypatch.setattr(client_patterns, "forget", lambda u: None)
 
     app = FastAPI()
     app.include_router(routes.router)

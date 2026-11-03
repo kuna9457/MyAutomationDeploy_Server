@@ -161,6 +161,68 @@ def resync(node_id: Optional[str] = None, _: CurrentUser = Depends(require_admin
     return {"ok": True, "asked": hub.resync(node_id)}
 
 
+class SyncFromAdmin(BaseModel):
+    confirm_live: bool = False
+
+
+@router.post("/broadcast/sync-admin")
+def sync_broadcast_to_admin(req: SyncFromAdmin,
+                            user: CurrentUser = Depends(require_admin)):
+    """Make the client broadcast run EXACTLY what the admin's own bot is
+    running — same environment, mode, strategy, instruments, RR, score, exit
+    style, stop band and square-off. Broker, capital and risk limits are never
+    copied: every client sizes on their own account.
+
+    Reads the RUNNING bot, not the sidebar form, so it copies what is really
+    deciding trades. Starts the broadcast if it is off; if it is on with
+    different settings it is restarted (stop -> start) with the copied ones;
+    if it already matches, nothing is touched.
+    """
+    import fleet_broadcast
+    engines = [e for e in engine_registry.get_engines(user.username)
+               if e.state.running]
+    if not engines:
+        raise HTTPException(409, "Start your own bot first — the sync copies "
+                                 "the settings your running bot uses.")
+    if len(engines) > 1:
+        raise HTTPException(400, "Your bot is running several strategies from "
+                                 "the strategy board. A broadcast carries one "
+                                 "strategy — start a single-strategy run to sync.")
+    cfg = fleet_broadcast.config_from_engine(engines[0])
+    reason = cfg.validate()
+    if reason:
+        raise HTTPException(400, f"Cannot broadcast this run: {reason}")
+    if cfg.environment == "Live" and not req.confirm_live:
+        raise HTTPException(
+            400, "Your bot is LIVE — syncing tells every connected client "
+                 "account to place real orders. Confirm to continue.")
+
+    if hub.active and hub.config is not None \
+            and hub.config.to_dict() == cfg.to_dict():
+        return {"ok": True, "changed": False, "config": cfg.to_dict(),
+                **hub.status()}
+
+    previous = hub.config if hub.active else None
+    if previous is not None:
+        hub.stop()
+    try:
+        hub.start(cfg)
+    except (ValueError, RuntimeError) as exc:
+        # Never leave clients with nothing running because the sync failed:
+        # put the broadcast they had back.
+        restored = ""
+        if previous is not None:
+            try:
+                hub.start(previous)
+                restored = " The previous broadcast was restored."
+            except Exception as exc2:                       # pragma: no cover
+                restored = f" Restoring the previous broadcast also failed: {exc2}"
+        raise HTTPException(409 if isinstance(exc, RuntimeError) else 400,
+                            f"{exc}{restored}")
+    return {"ok": True, "changed": True, "restarted": previous is not None,
+            "config": cfg.to_dict(), **hub.status()}
+
+
 # --------------------------------------------------------------------------- #
 #  How all the clients are doing (admin)
 # --------------------------------------------------------------------------- #

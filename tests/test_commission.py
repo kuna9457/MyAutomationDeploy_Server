@@ -17,6 +17,7 @@ import pytest
 import commission
 import config_store
 import mongo_client
+import service_fees
 import user_manager
 
 # Monday 2026-10-12. Last finished week: Mon 5 Oct - Sun 11 Oct.
@@ -43,6 +44,8 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(mongo_client, "get_db", lambda: None)
     monkeypatch.setattr(commission, "_LOCAL_PATH",
                         str(tmp_path / "invoices.json"))
+    monkeypatch.setattr(service_fees, "_LOCAL_PATH",
+                        str(tmp_path / "service_invoices.json"))
     monkeypatch.setattr(commission, "_today", lambda: TODAY)
     monkeypatch.setattr(commission, "_ledger_is_shared", lambda: True)
 
