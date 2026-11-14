@@ -65,6 +65,10 @@ async def _lifespan(_app: FastAPI):
         from fleet_broadcast import hub
         threading.Thread(target=hub.resume_if_active, daemon=True,
                          name="fleet-resume").start()
+        # Monday close-out of last week's commission + the admin's summary
+        # email. Hub only, so the admin gets ONE email, not one per server.
+        import commission_weekly
+        commission_weekly.start_background()
     yield
 
 

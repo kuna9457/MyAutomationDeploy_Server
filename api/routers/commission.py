@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 import commission
 import commission_notify
+import commission_weekly
 import service_fees
 from api.auth import CurrentUser, get_current_user, require_admin
 
@@ -111,6 +112,25 @@ def put_rate(username: str, req: RateRequest,
 def put_invoice_status(username: str, week_start: str, req: StatusRequest,
                        _: CurrentUser = Depends(require_admin)):
     return _run(commission.admin_set_status, username, week_start, req.status)
+
+
+@router.post("/admin/clients/{username}/invoices/{week_start}/email")
+def email_client_report(username: str, week_start: str,
+                        _: CurrentUser = Depends(require_admin)):
+    """Email one client their weekly report + commission due. Synchronous, so
+    the admin sees at once whether it went (e.g. no email on the account)."""
+    return _run(commission_weekly.send_client_report, username, week_start)
+
+
+@router.get("/admin/weekly-report")
+def weekly_report_status(_: CurrentUser = Depends(require_admin)):
+    return commission_weekly.status()
+
+
+@router.post("/admin/weekly-report")
+def send_weekly_report_now(_: CurrentUser = Depends(require_admin)):
+    """Close out last week now and (re)send the admin summary email."""
+    return commission_weekly.run_week(force=True)
 
 
 @router.put("/admin/clients/{username}/service-plan")

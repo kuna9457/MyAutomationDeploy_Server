@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from dataclasses import asdict, dataclass
 
 import config
@@ -125,15 +126,37 @@ def load(user_id: str = "admin") -> LiveRiskLimits:
     return LiveRiskLimits()
 
 
+def _stored(user_id: str):
+    """This user's limits from the durable document, or None if it has no
+    entry or can't be read right now."""
+    try:
+        by_user = config_store.load(_KEY)
+        if isinstance(by_user, dict) and user_id in by_user:
+            return _coerce(by_user[user_id])
+    except Exception:
+        pass
+    return None
+
+
 _limits_cache: dict[str, LiveRiskLimits] = {}
+_loaded_at: dict[str, float] = {}
+#: How long a cached copy is trusted before re-reading the durable store. The
+#: admin sets a client's daily-loss cap on the HUB, while that client's bot may
+#: run in another process (their own server) — without a refresh, the change
+#: would never reach it until a restart. Short enough to apply within a
+#: minute, long enough that the per-tick read stays an in-memory lookup.
+_CACHE_SECONDS = 60.0
 
 
 def get_limits(user_id: str = "admin") -> LiveRiskLimits:
     """A snapshot copy — callers must never mutate the shared instance
     in-place, since that would race with set_limits()."""
     with _lock:
-        if user_id not in _limits_cache:
+        now = time.monotonic()
+        if (user_id not in _limits_cache
+                or now - _loaded_at.get(user_id, 0.0) > _CACHE_SECONDS):
             _limits_cache[user_id] = load(user_id)
+            _loaded_at[user_id] = now
         return LiveRiskLimits(**asdict(_limits_cache[user_id]))
 
 
@@ -142,11 +165,19 @@ def set_limits(user_id: str = "admin", **kwargs) -> LiveRiskLimits:
     kwargs are ignored rather than raising, so a stale UI field never crashes
     the save. Takes effect on a RUNNING live bot on its very next tick."""
     with _lock:
-        current = asdict(_limits_cache.get(user_id) or load(user_id))
+        # Base the update on the DURABLE copy, not this process's cache: the
+        # admin (hub) and the client (their own server) both write this
+        # account's limits, and merging onto a stale cache would quietly put
+        # back a field the other side has since changed.
+        base = _stored(user_id)
+        if base is None:
+            base = _limits_cache.get(user_id) or load(user_id)
+        current = asdict(base)
         current.update({k: v for k, v in kwargs.items()
                         if k in LiveRiskLimits.__dataclass_fields__})
         updated = LiveRiskLimits(**current)
         _limits_cache[user_id] = updated
+        _loaded_at[user_id] = time.monotonic()
         try:
             by_user = config_store.load(_KEY)
             if not isinstance(by_user, dict):
@@ -174,6 +205,7 @@ def forget(user_id: str) -> None:
     """Drop one account's saved limits — used only when the account is deleted."""
     with _lock:
         _limits_cache.pop(user_id, None)
+        _loaded_at.pop(user_id, None)
         try:
             by_user = config_store.load(_KEY)
             if isinstance(by_user, dict) and user_id in by_user:
