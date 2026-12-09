@@ -60,6 +60,14 @@ class ControlPreset:
     #: Signal-score threshold saved with this setup. 0 = the strategy's own.
     min_score: float = 0.0
     mcx_lots: dict[str, int] = field(default_factory=dict)
+    #: End-of-session flat-out. "" = the segment default (14:58 equity). Saved
+    #: here so a setup carries its own square-off and the timed start
+    #: (start_scheduler.py) trades exactly what was saved.
+    square_off_time: str = ""
+    square_off_enabled: bool = True
+    #: How an open position is managed after its first target (config.EXIT_STYLES).
+    exit_style: str = "strategy"
+    trail_atr_mult: float = 0.0
     #: symbol -> that symbol's settings, as they were for `mode` when saved.
     #: Stored as plain dicts so the file stays readable and this module needs
     #: no special decoding; validated on the way in and out.
@@ -126,6 +134,13 @@ def validate(preset: ControlPreset) -> ControlPreset:
             f"{config.MIN_SCORE_MIN:g}-{config.MIN_SCORE_MAX:g}, or 0 for the "
             f"strategy's own.")
 
+    square_off_time = str(preset.square_off_time or "").strip()
+    if square_off_time and config.parse_clock(square_off_time) is None:
+        raise ValueError(f"square_off_time {square_off_time!r} must be HH:MM.")
+    exit_style = str(preset.exit_style or "strategy")
+    if not config.is_valid_exit_style(exit_style):
+        raise ValueError(f"Unknown exit_style {exit_style!r}.")
+
     # Each per-symbol entry goes through symbol_config's own validation, so a
     # preset can never carry a window or RR the live editor would have refused.
     symbol_configs: dict[str, dict] = {}
@@ -148,6 +163,10 @@ def validate(preset: ControlPreset) -> ControlPreset:
         capital=capital,
         min_score=min_score,
         mcx_lots={str(k): int(v) for k, v in (preset.mcx_lots or {}).items()},
+        square_off_time=square_off_time,
+        square_off_enabled=bool(preset.square_off_enabled),
+        exit_style=exit_style,
+        trail_atr_mult=float(preset.trail_atr_mult or 0.0),
         symbol_configs=symbol_configs,
         saved_at=preset.saved_at or _now_iso(),
     )

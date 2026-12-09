@@ -76,7 +76,7 @@ def test_live_square_off_is_untouched_by_the_research_flags():
     them, so no combination of them can leave a real intraday position open
     past the flat-out."""
     assert Mode.INTRADAY in config.SQUARE_OFF_MODES
-    assert config.square_off_time_for(Segment.EQUITY, Mode.INTRADAY) == time(15, 9)
+    assert config.square_off_time_for(Segment.EQUITY, Mode.INTRADAY) == time(14, 58)
     # Candlestick Intraday's cutoff was removed 2026-10-07 — none to derive.
     assert config.entry_cutoff_for(Segment.EQUITY, Mode.INTRADAY, P) is None
     for fn in (config.square_off_time_for, config.entry_cutoff_for):

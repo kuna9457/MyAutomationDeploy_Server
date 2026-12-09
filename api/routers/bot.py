@@ -527,6 +527,19 @@ def start_bot(req: StartBotRequest, user: CurrentUser = Depends(get_current_user
         raise HTTPException(400, detail)
     engine_registry.set_engine(user.username, eng)
 
+    # ADMIN: remember the square-off just used for this mode, so the sidebar
+    # opens on it next time instead of resetting to the default. Previously it
+    # was saved only by "publish to clients", which does not run when
+    # auto-start-clients is off — so the choice vanished on the next fresh
+    # open. Touches only these two fields of the mode's saved entry.
+    if user.role == "admin":
+        try:
+            admin_config.set_mode_config(
+                mode.value, square_off_time=square_off_time,
+                square_off_enabled=square_off_enabled)
+        except Exception as exc:              # never block a started bot
+            print(f"[bot] could not remember square-off: {exc}")
+
     out = {"ok": True, "strategy": eng.strategy.name, "broker": eng.broker.name}
 
     # ADMIN ONLY, and only AFTER admin's own engine is confirmed running:

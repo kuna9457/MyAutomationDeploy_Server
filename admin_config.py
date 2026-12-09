@@ -63,7 +63,7 @@ class ModeConfig:
     #: evidence. It never touches position size, the risk cap or the stop.
     min_score: float = 0.0
     #: End-of-session flat-out for this mode. "" = the segment's own default
-    #: (config.DEFAULT_SQUARE_OFF — 15:09 equity, 23:15 MCX). "HH:MM" IST to
+    #: (config.DEFAULT_SQUARE_OFF — 14:58 equity, 23:15 MCX). "HH:MM" IST to
     #: override. Ignored entirely for Swing, which holds overnight by design.
     square_off_time: str = ""
     #: Master switch. ON by default: an intraday position left open past the

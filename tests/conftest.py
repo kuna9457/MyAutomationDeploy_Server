@@ -12,3 +12,4 @@ os.environ.setdefault("MCX_AUTO_ROLL", "false")
 os.environ.setdefault("BROKER_SYNC_ENABLED", "false")
 # Never email a weekly commission report from a test run.
 os.environ.setdefault("COMMISSION_WEEKLY_ENABLED", "false")
+os.environ.setdefault("START_SCHEDULER_ENABLED", "false")

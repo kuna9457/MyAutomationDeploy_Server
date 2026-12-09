@@ -269,12 +269,13 @@ def test_the_RR_control_moves_the_target_and_nothing_else(rr):
 # --------------------------------------------------------------------------- #
 #  6. Session rules
 # --------------------------------------------------------------------------- #
-def test_no_new_entries_after_15_00():
-    """The script's `if current_time.hour >= 15: continue`, expressed the way
-    this bot expresses it — derived from the flat-out, so shortening the day
-    moves it too."""
+def test_no_new_entries_in_the_last_nine_minutes_before_flat_out():
+    """The script's `if current_time.hour >= 15: continue` was 15:00 against the
+    old 15:09 flat-out. It is expressed the way this bot expresses it — nine
+    minutes before the flat-out — so the owner's move of the flat-out to 14:58
+    (2026-12-09) moves it to 14:49, and shortening the day moves it too."""
     p = strategy.resolve_strategy(Mode.INTRADAY, KEY).params
-    assert config.entry_cutoff_for(Segment.EQUITY, Mode.INTRADAY, p) == time(15, 0)
+    assert config.entry_cutoff_for(Segment.EQUITY, Mode.INTRADAY, p) == time(14, 49)
     assert config.entry_cutoff_for(Segment.EQUITY, Mode.INTRADAY, p,
                                    "14:00") == time(13, 51)
 

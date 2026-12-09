@@ -27,7 +27,8 @@ from api.schemas import (AdminConfigRequest, ClientModesRequest,
                          CreateClientRequest, PresetSaveRequest,
                          RangeResetRequest, SetEmailRequest,
                          PatternConfigRequest, SetPasswordRequest,
-                         SetStatusRequest, StrategyGroupsRequest,
+                         SetStatusRequest, StartScheduleRequest,
+                         StrategyGroupsRequest,
                          SymbolConfigRequest)
 from config import Environment, Mode
 from db_manager import DBManager
@@ -531,6 +532,33 @@ def load_preset(name: str):
 def delete_preset(name: str):
     presets.delete(name)
     return list_presets()
+
+
+# -- timed Start Bot (start_scheduler.py) -------------------------------------- #
+@router.get("/start-schedule")
+def get_start_schedule():
+    import start_scheduler
+    return start_scheduler.status()
+
+
+@router.put("/start-schedule")
+def put_start_schedule(req: StartScheduleRequest):
+    import start_scheduler
+    try:
+        start_scheduler.save(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return start_scheduler.status()
+
+
+@router.post("/start-schedule/run-now")
+def run_start_schedule_now():
+    """Start the scheduled setup right now (does not count as today's run)."""
+    import start_scheduler
+    res = start_scheduler.start_now()
+    if not res["ok"]:
+        raise HTTPException(400, res["message"])
+    return res
 
 
 # --------------------------------------------------------------------------- #

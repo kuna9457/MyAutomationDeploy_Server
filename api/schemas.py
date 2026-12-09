@@ -130,7 +130,7 @@ class BacktestRequest(BaseModel):
     min_stop_pct: float = 0.0
     #: HOLD PAST THE SESSION. False (the default) = every existing request,
     #: unchanged: an Intraday/Scalper position is squared off at the segment
-    #: flat-out (15:09 equity) whatever its P&L. True removes that flat-out
+    #: flat-out (14:58 equity) whatever its P&L. True removes that flat-out
     #: AND the entry cutoff derived from it, so a position closes only on its
     #: own stop, target, trail or max-hold.
     #:
@@ -184,7 +184,7 @@ class BulkBacktestRequest(BaseModel):
     min_stop_pct: float = 0.0
     #: HOLD PAST THE SESSION. False (the default) = every existing request,
     #: unchanged: an Intraday/Scalper position is squared off at the segment
-    #: flat-out (15:09 equity) whatever its P&L. True removes that flat-out
+    #: flat-out (14:58 equity) whatever its P&L. True removes that flat-out
     #: AND the entry cutoff derived from it, so a position closes only on its
     #: own stop, target, trail or max-hold.
     #:
@@ -245,7 +245,7 @@ class RRSweepRequest(BaseModel):
     min_stop_pct: float = 0.0
     #: HOLD PAST THE SESSION. False (the default) = every existing request,
     #: unchanged: an Intraday/Scalper position is squared off at the segment
-    #: flat-out (15:09 equity) whatever its P&L. True removes that flat-out
+    #: flat-out (14:58 equity) whatever its P&L. True removes that flat-out
     #: AND the entry cutoff derived from it, so a position closes only on its
     #: own stop, target, trail or max-hold.
     #:
@@ -357,7 +357,7 @@ class AdminConfigRequest(BaseModel):
     #: Signal-score threshold for this mode. 0 = inherit the strategy's own.
     #: Range-checked in the route (config.is_valid_min_score).
     min_score: float = 0.0
-    #: End-of-session flat-out. "" = the segment default (15:09 equity).
+    #: End-of-session flat-out. "" = the segment default (14:58 equity).
     square_off_time: str = ""
     square_off_enabled: bool = True
     #: How an OPEN position is managed after its first target, for this mode —
@@ -481,7 +481,24 @@ class PresetSaveRequest(BaseModel):
     capital: float = 100_000.0
     min_score: float = 0.0
     mcx_lots: dict[str, int] = {}
+    square_off_time: str = ""
+    square_off_enabled: bool = True
+    exit_style: str = "strategy"
+    trail_atr_mult: float = 0.0
     #: symbol -> that symbol's settings for `mode`, as SymbolConfigRequest's
     #: fields. Omitted entirely, the preset simply carries no per-symbol
     #: customisation and loading it clears the mode's settings.
     symbol_configs: dict[str, dict] = {}
+
+
+class StartScheduleRequest(BaseModel):
+    """Timed Start Bot (start_scheduler.py). Admin only."""
+    enabled: bool = False
+    #: Name of a saved setup (presets.py) to start.
+    preset: str = ""
+    #: HH:MM IST.
+    time: str = "09:30"
+    #: 0=Mon .. 6=Sun.
+    days: list[int] = [0, 1, 2, 3, 4]
+    #: YYYY-MM-DD exchange holidays to skip.
+    skip_dates: list[str] = []

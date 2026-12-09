@@ -69,6 +69,9 @@ async def _lifespan(_app: FastAPI):
         # email. Hub only, so the admin gets ONE email, not one per server.
         import commission_weekly
         commission_weekly.start_background()
+        # Admin's timed Start Bot from a saved setup (start_scheduler.py).
+        import start_scheduler
+        start_scheduler.start_background()
     yield
 
 

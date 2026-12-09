@@ -550,12 +550,14 @@ def market_hours_for_segment(segment: Segment) -> MarketHours:
 #  intended to fund. So the bot closes everything itself, at a time it picks,
 #  while there is still liquidity to get out on.
 #
-#  15:09 for equity: ~20 minutes before the 15:30 close, comfortably ahead of
-#  the closing auction and the last-minute spread widening, and ahead of most
-#  brokers' own auto-square-off (typically 15:15-15:20) so the exit happens on
-#  OUR terms rather than theirs.
+#  14:58 for equity (owner's choice, 2026-12-09; was 15:09): ~32 minutes before
+#  the 15:30 close, comfortably ahead of the closing auction and the last-minute
+#  spread widening, and well ahead of brokers' own auto-square-off (15:15 from
+#  2026) so the exit happens on OUR terms rather than theirs — and an exit the
+#  broker rejects still leaves time to retry or close by hand. Every entry
+#  cutoff derived from it (entry_cutoff_for) moves with it.
 #
-#  MCX runs to 23:30, so it gets its own, later cutoff — using 15:09 there
+#  MCX runs to 23:30, so it gets its own, later cutoff — using 14:58 there
 #  would cut the commodity session off in the middle of its most active hours.
 #
 #  This fires REGARDLESS of profit or loss: it is a time stop, not a decision.
@@ -563,11 +565,11 @@ def market_hours_for_segment(segment: Segment) -> MarketHours:
 #  end-of-day exit to it would silently convert it into an intraday strategy.
 # --------------------------------------------------------------------------- #
 DEFAULT_SQUARE_OFF = {
-    Segment.EQUITY: time(15, 9),
+    Segment.EQUITY: time(14, 58),
     Segment.MCX: time(23, 15),
     # 15:45 New York. Chosen to mirror NSE's semantics EXACTLY rather than to
-    # match its clock: 15:09 IST is passed by NSE's final 15-minute bar (which
-    # starts 15:15), so the square-off always fires on the last bar. The US
+    # match its clock: NSE's old 15:09 was passed by its final 15-minute bar
+    # (which starts 15:15), so the square-off always fired on the last bar. The US
     # session's final 15-minute bar starts at 15:45, so a 15:50 cutoff would be
     # passed by NO bar at all and the square-off would silently never run,
     # letting intraday positions drift out of the session. 15:45 restores the
@@ -582,7 +584,7 @@ SQUARE_OFF_MODES = (Mode.INTRADAY, Mode.SCALPER)
 
 
 def default_square_off(segment: Segment) -> time:
-    return DEFAULT_SQUARE_OFF.get(segment, time(15, 9))
+    return DEFAULT_SQUARE_OFF.get(segment, time(14, 58))
 
 
 def parse_clock(value: str) -> Optional[time]:

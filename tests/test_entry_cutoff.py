@@ -31,8 +31,8 @@ PC = replace(P, entry_cutoff_before_close=190)
 #  The derivation.
 # --------------------------------------------------------------------------- #
 def test_cutoff_is_derived_from_the_flat_out_not_configured_as_a_clock():
-    assert config.square_off_time_for(Segment.EQUITY, Mode.INTRADAY) == time(15, 9)
-    assert config.entry_cutoff_for(Segment.EQUITY, Mode.INTRADAY, PC) == time(11, 59)
+    assert config.square_off_time_for(Segment.EQUITY, Mode.INTRADAY) == time(14, 58)
+    assert config.entry_cutoff_for(Segment.EQUITY, Mode.INTRADAY, PC) == time(11, 48)
 
 
 def test_moving_the_square_off_moves_the_cutoff_with_it():
