@@ -53,7 +53,8 @@ def test_validate_rejects_bad_input():
         ss.validate({"enabled": True, "preset": "nope"})
     with pytest.raises(ValueError):
         ss.validate({"enabled": True, "preset": "A", "days": [0], "skip_dates": ["x"]})
-    assert ss.validate({"enabled": True, "preset": "A", "days": [0]})["time"] == "09:30"
+    v = ss.validate({"enabled": True, "preset": "A", "days": [0]})
+    assert v["time"] == "09:30" and v["square_off_time"] == "14:58"
 
 
 def test_success_runs_once_per_day(monkeypatch):
@@ -90,3 +91,11 @@ def test_preset_carries_square_off():
     assert p.square_off_time == "14:30" and p.exit_style == "fixed"
     with pytest.raises(ValueError):
         presets.validate(presets.ControlPreset(square_off_time="99:99"))
+
+
+def test_scheduled_start_uses_the_panels_square_off():
+    s = ss._defaults()
+    s.update(square_off_time="14:30")
+    assert ss._request_from(presets.ControlPreset(square_off_time="15:09"), s
+                            ).square_off_time == "14:30"
+    assert ss._defaults()["square_off_time"] == "14:58"

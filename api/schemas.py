@@ -502,3 +502,6 @@ class StartScheduleRequest(BaseModel):
     days: list[int] = [0, 1, 2, 3, 4]
     #: YYYY-MM-DD exchange holidays to skip.
     skip_dates: list[str] = []
+    #: Auto square-off for the scheduled run, HH:MM IST.
+    square_off_time: str = "14:58"
+    square_off_enabled: bool = True

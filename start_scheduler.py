@@ -44,6 +44,7 @@ _lock = threading.Lock()
 _thread: Optional[threading.Thread] = None
 
 DEFAULT_TIME = "09:30"
+DEFAULT_SQUARE_OFF = "14:58"
 #: Never start later than this many minutes after the set time.
 LATE_START_MINUTES = 90
 #: Keep retrying a failed start for this long after the first attempt.
@@ -62,7 +63,12 @@ def enabled() -> bool:
 # --------------------------------------------------------------------------- #
 def _defaults() -> dict:
     return {"enabled": False, "preset": "", "time": DEFAULT_TIME,
-            "days": [0, 1, 2, 3, 4], "skip_dates": [], "last_run": {}}
+            "days": [0, 1, 2, 3, 4], "skip_dates": [],
+            #: End-of-day auto square-off used by the SCHEDULED start. Kept
+            #: explicit (14:58) so the panel always shows what will be used;
+            #: it overrides whatever the saved setup carried.
+            "square_off_time": DEFAULT_SQUARE_OFF, "square_off_enabled": True,
+            "last_run": {}}
 
 
 def get() -> dict:
@@ -87,6 +93,9 @@ def validate(raw: dict) -> dict:
             skips.append(date.fromisoformat(str(s)).isoformat())
         except ValueError:
             raise ValueError(f"Skip date {s!r} must be YYYY-MM-DD.")
+    so = config.parse_clock(str(raw.get("square_off_time") or DEFAULT_SQUARE_OFF))
+    if so is None:
+        raise ValueError("Square-off time must be HH:MM (24-hour, IST).")
     name = str(raw.get("preset") or "")
     on = bool(raw.get("enabled"))
     if on:
@@ -97,7 +106,9 @@ def validate(raw: dict) -> dict:
         if not days:
             raise ValueError("Pick at least one day.")
     return {"enabled": on, "preset": name, "time": clock.strftime("%H:%M"),
-            "days": days, "skip_dates": sorted(set(skips))}
+            "days": days, "skip_dates": sorted(set(skips)),
+            "square_off_time": so.strftime("%H:%M"),
+            "square_off_enabled": bool(raw.get("square_off_enabled", True))}
 
 
 def save(raw: dict) -> dict:
@@ -157,7 +168,7 @@ def _admin_user():
                        display_name=a.get("display_name", ""))
 
 
-def _request_from(preset: presets.ControlPreset):
+def _request_from(preset: presets.ControlPreset, sched: dict):
     from api.schemas import StartBotRequest
     return StartBotRequest(
         environment=preset.environment, mode=preset.mode,
@@ -165,8 +176,8 @@ def _request_from(preset: presets.ControlPreset):
         symbols=preset.symbols, capital=preset.capital,
         broker=preset.broker if preset.environment == "Live" else None,
         mcx_lots=preset.mcx_lots, min_score=preset.min_score,
-        square_off_time=preset.square_off_time,
-        square_off_enabled=preset.square_off_enabled,
+        square_off_time=sched.get("square_off_time") or DEFAULT_SQUARE_OFF,
+        square_off_enabled=bool(sched.get("square_off_enabled", True)),
         exit_style=preset.exit_style, trail_atr_mult=preset.trail_atr_mult)
 
 
@@ -192,7 +203,7 @@ def start_now(sched: Optional[dict] = None) -> dict:
         # mode, so restore them exactly as loading the setup would.
         presets.apply(name)
         try:
-            bot_router.start_bot(_request_from(preset), admin)
+            bot_router.start_bot(_request_from(preset, sched), admin)
         except HTTPException as exc:
             return {"ok": False, "message": str(exc.detail)}
         return {"ok": True, "message": f"Started “{name}”."}
