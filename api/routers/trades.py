@@ -16,11 +16,13 @@ from __future__ import annotations
 import os
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
 
 from api.auth import CurrentUser, get_current_user, require_admin
 import broker_sync
 import config
+import performance_reports
 from config import Environment
 from db_manager import DBManager
 
@@ -159,6 +161,50 @@ def broker_sync_everyone(_admin: CurrentUser = Depends(require_admin)):
             "synced": [r["username"] for r in results if r.get("ok")],
             "skipped": [{"username": r["username"], "reason": r.get("reason", "")}
                         for r in results if not r.get("ok")]}
+
+
+# -- weekly / monthly performance workbooks (performance_reports.py) ---------- #
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+class ReportSettings(BaseModel):
+    capital: float
+
+
+def _report(fn, *args):
+    try:
+        return fn(*args)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@router.get("/reports")
+def performance_report_list(admin: CurrentUser = Depends(require_admin)):
+    """Admin: own Live equity reports, weekly and monthly."""
+    return performance_reports.overview(admin.username, _db)
+
+
+@router.put("/reports/settings")
+def performance_report_settings(req: ReportSettings,
+                                admin: CurrentUser = Depends(require_admin)):
+    _report(performance_reports.set_capital, admin.username, req.capital)
+    return performance_reports.overview(admin.username, _db)
+
+
+@router.post("/reports/{kind}/{start}/rebuild")
+def performance_report_rebuild(kind: str, start: str,
+                               admin: CurrentUser = Depends(require_admin)):
+    _report(performance_reports.rebuild, admin.username, kind, start, _db)
+    return performance_reports.overview(admin.username, _db)
+
+
+@router.get("/reports/{kind}/{start}/download")
+def performance_report_download(kind: str, start: str,
+                                admin: CurrentUser = Depends(require_admin)):
+    report = _report(performance_reports.get_report, admin.username, kind, start, _db)
+    name = performance_reports.filename(report)
+    return Response(performance_reports.render(report), media_type=_XLSX,
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 
 @router.get("/export")

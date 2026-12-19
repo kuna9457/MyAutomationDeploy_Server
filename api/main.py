@@ -72,6 +72,9 @@ async def _lifespan(_app: FastAPI):
         # Admin's timed Start Bot from a saved setup (start_scheduler.py).
         import start_scheduler
         start_scheduler.start_background()
+        # Admin's weekly/monthly performance workbooks (performance_reports.py).
+        import performance_reports
+        performance_reports.start_background()
     yield
 
 
