@@ -175,3 +175,6 @@ frontend/
 # Local Phase 1 study and runtime logs
 analysis/phase1_study/
 logs/
+
+# campaign sheet: client names and emails
+campaign/
