@@ -8,7 +8,6 @@ from datetime import datetime
 import pytest
 
 import config
-import data_feed
 import tick_export
 import tick_recorder as tr
 
@@ -56,15 +55,48 @@ class MemStore:
             yield d["symbol"], tr.unpack(d["data"])
 
 
+class FakeStream:
+    """Stands in for the Upstox connection."""
+    made = []
+
+    def __init__(self, token, ingest):
+        self.token, self.ingest = token, ingest
+        self.connected = True
+        self.error = ""
+        self.started_with = None
+        self.updates = []
+        self.stopped = False
+        FakeStream.made.append(self)
+
+    def start(self, key_map):
+        self.started_with = dict(key_map)
+
+    def update(self, key_map):
+        self.updates.append(dict(key_map))
+
+    def stop(self):
+        self.stopped = True
+        self.connected = False
+
+
+REAL = [i.symbol for i in config.ALL_INSTRUMENTS
+        if i.segment != config.Segment.US_EQUITY]
+US = [i.symbol for i in config.ALL_INSTRUMENTS
+      if i.segment == config.Segment.US_EQUITY]
+
+
 @pytest.fixture
 def rec(monkeypatch):
     mem = {}
+    FakeStream.made = []
     monkeypatch.setattr(tr.config_store, "load", lambda k: dict(mem.get(k, {})))
     monkeypatch.setattr(tr.config_store, "save", lambda k, v: mem.__setitem__(k, v))
     monkeypatch.setattr(tr.config, "now_ist", lambda: datetime(2026, 12, 22, 10, 0))
-    r = tr.TickRecorder(store=MemStore())
+    monkeypatch.setattr(tr, "market_token", lambda: "tok")
+    monkeypatch.setattr(tr, "bot_feed_usage", lambda: (0, 0))
+    r = tr.TickRecorder(store=MemStore(), stream_factory=FakeStream)
     yield r
-    data_feed.remove_message_tap(r._tap)
+    r.stop()
 
 
 def ms(h, m, s=0, day=22):
@@ -86,7 +118,7 @@ KEYS = {"K1": "INFY", "K2": "TCS"}
 def feed_in(r, *messages):
     r._armed = True
     for m in messages:
-        r._tap(m, KEYS)
+        r.ingest(m, KEYS)
     while not r._q.empty():
         r._process(r._q.get_nowait())
 
@@ -134,7 +166,7 @@ def test_ticks_are_stored_by_symbol_and_date(rec):
 
 
 def test_a_disarmed_recorder_takes_nothing(rec):
-    rec._tap(msg("K1", 100, ms(9, 15)), KEYS)
+    rec.ingest(msg("K1", 100, ms(9, 15)), KEYS)
     assert rec._q.empty()
 
 
@@ -171,7 +203,7 @@ def test_a_full_queue_drops_and_counts_instead_of_blocking(rec):
     rec._q = tr.queue.Queue(maxsize=1)
     rec._armed = True
     for i in range(4):
-        rec._tap(msg("K1", 100 + i, ms(9, 15, i)), KEYS)
+        rec.ingest(msg("K1", 100 + i, ms(9, 15, i)), KEYS)
     assert rec.dropped == 3
 
 
@@ -216,13 +248,14 @@ def test_oldest_dates_go_first_and_today_never(rec):
 
 def test_today_alone_over_the_cap_pauses_recording(rec, monkeypatch):
     mb = 1024 * 1024
-    rec._armed = True
-    data_feed.add_message_tap(rec._tap)
+    rec._save(symbols=REAL[:1])
+    rec.start()
+    stream = rec._stream
     rec.store.docs = [_chunk("2026-12-22", "INFY", 1, 80 * mb)]
     rec._save(max_mb=50)
     rec.enforce_limit()
     assert rec.space_full and not rec._armed
-    assert rec._tap not in data_feed._message_taps
+    assert stream.stopped
     assert len(rec.store.docs) == 1                  # today's data is kept
     assert rec.settings()["enabled"] is False
 
@@ -236,27 +269,58 @@ def test_limit_is_validated(rec):
 # --------------------------------------------------------------------------- #
 #  Start / stop
 # --------------------------------------------------------------------------- #
-def test_start_and_stop_register_and_remove_the_tap(rec):
+def test_start_opens_its_own_connection_on_the_chosen_stocks_only(rec):
+    rec._save(symbols=REAL[:2])
     rec.start()
-    assert rec._tap in data_feed._message_taps and rec.armed
+    st = FakeStream.made[0]
+    assert rec.armed and st.token == "tok"
+    assert set(st.started_with.values()) == set(REAL[:2])
     assert rec.settings()["enabled"] is True
-    rec._tap(msg("K1", 100, ms(9, 15)), KEYS)
+    rec.ingest(msg("K1", 100, ms(9, 15)), KEYS)
     rec.stop()
-    assert rec._tap not in data_feed._message_taps and not rec.armed
+    assert st.stopped and not rec.armed
     assert rec.settings()["enabled"] is False
-    assert sum(e["n"] for e in rec.store.usage()) == 1     # flushed on stop
+    assert sum(e["n"] for e in rec.store.usage()) == 1       # flushed on stop
+
+
+def test_start_needs_stocks_a_token_and_a_free_connection(rec, monkeypatch):
+    with pytest.raises(RuntimeError, match="at least one stock"):
+        rec.start()
+    rec._save(symbols=REAL[:1])
+    monkeypatch.setattr(tr, "market_token", lambda: "")
+    with pytest.raises(RuntimeError, match="Upstox token"):
+        rec.start()
+    monkeypatch.setattr(tr, "market_token", lambda: "tok")
+    monkeypatch.setattr(tr, "bot_feed_usage", lambda: (40, 2))
+    with pytest.raises(RuntimeError, match="already holds 2"):
+        rec.start()
+    assert not rec.armed and FakeStream.made == []
 
 
 def test_start_is_refused_when_mongo_is_unreachable(rec):
+    rec._save(symbols=REAL[:1])
+
     def boom():
         raise RuntimeError("MongoDB is not reachable.")
     rec.store.ping = boom
     with pytest.raises(RuntimeError, match="Cannot start"):
         rec.start()
-    assert not rec.armed and rec._tap not in data_feed._message_taps
+    assert not rec.armed and FakeStream.made == []
+
+
+def test_a_connection_that_cannot_open_is_reported_and_leaves_nothing_armed(rec):
+    class Bad(FakeStream):
+        def start(self, key_map):
+            raise RuntimeError("401 Unauthorized")
+    rec._stream_factory = Bad
+    rec._save(symbols=REAL[:1])
+    with pytest.raises(RuntimeError, match="401"):
+        rec.start()
+    assert not rec.armed
 
 
 def test_resume_only_when_left_on(rec):
+    rec._save(symbols=REAL[:1])
     rec.resume_if_enabled()
     assert not rec.armed
     rec._save(enabled=True)
@@ -265,52 +329,147 @@ def test_resume_only_when_left_on(rec):
     rec.stop()
 
 
+def test_a_dead_connection_is_rebuilt_with_the_current_token(rec, monkeypatch):
+    rec._save(symbols=REAL[:1])
+    rec.start()
+    first = rec._stream
+    first.connected = False
+    rec._ensure_stream()                      # too soon after connecting
+    assert rec._stream is first
+    rec._last_connect -= tr.RECONNECT_SECONDS + 1
+    monkeypatch.setattr(tr, "market_token", lambda: "fresh-token")
+    rec._ensure_stream()
+    assert rec._stream is not first and first.stopped
+    assert rec._stream.token == "fresh-token"
+
+
+def test_no_reconnect_while_the_bot_holds_both_connections(rec, monkeypatch):
+    rec._save(symbols=REAL[:1])
+    rec.start()
+    first = rec._stream
+    first.connected = False
+    rec._last_connect -= tr.RECONNECT_SECONDS + 1
+    monkeypatch.setattr(tr, "bot_feed_usage", lambda: (10, 2))
+    rec._ensure_stream()
+    assert rec._stream is first and "Waiting" in rec.last_error
+
+
 # --------------------------------------------------------------------------- #
-#  The feed hook: listening must never disturb the feed
+#  Choosing stocks, and the safe limit
 # --------------------------------------------------------------------------- #
-def _feed():
-    f = data_feed.UpstoxWebSocketFeed("tok", config.Mode.INTRADAY)
-    f._key_to_symbol = {"K1": "INFY"}
-    return f
+def test_stocks_are_chosen_independently_of_the_bot(rec):
+    rec.set_symbols(REAL[:3])
+    assert rec.settings()["symbols"] == REAL[:3]
+    rec.set_symbols([REAL[0], REAL[0], REAL[1]])          # duplicates collapse
+    assert rec.settings()["symbols"] == REAL[:2]
 
 
-def test_a_raising_tap_cannot_stop_the_feed_updating(monkeypatch):
-    monkeypatch.setattr(data_feed, "_message_taps", [])
-
-    def bad(message, keys):
-        raise RuntimeError("tap exploded")
-    data_feed.add_message_tap(bad)
-    f = _feed()
-    f._on_message(msg("K1", 123.5, ms(9, 15)))
-    q = f._quotes["INFY"]
-    assert q.ltp == 123.5 and f.tick_count == 1
+def test_unknown_and_us_stocks_are_refused(rec):
+    with pytest.raises(ValueError, match="cannot be recorded"):
+        rec.set_symbols(["NOT_A_STOCK"])
+    if US:
+        with pytest.raises(ValueError, match="US"):
+            rec.set_symbols([US[0]])
 
 
-def test_with_no_tap_the_feed_behaves_exactly_as_before(monkeypatch):
-    monkeypatch.setattr(data_feed, "_message_taps", [])
-    f = _feed()
-    f._on_message(msg("K1", 55.0, ms(9, 15)))
-    assert f._quotes["INFY"].ltp == 55.0
+def test_changing_stocks_while_recording_needs_no_reconnect(rec):
+    rec.set_symbols(REAL[:1])
+    rec.start()
+    stream = rec._stream
+    rec.set_symbols(REAL[:3])
+    assert rec._stream is stream and len(stream.updates) == 1
+    assert set(stream.updates[0].values()) == set(REAL[:3])
 
 
-def test_the_tap_gets_the_raw_message_and_the_symbol_map(monkeypatch):
-    monkeypatch.setattr(data_feed, "_message_taps", [])
-    seen = []
-    data_feed.add_message_tap(lambda m, k: seen.append((m, dict(k))))
-    f = _feed()
-    m = msg("K1", 10.0, ms(9, 15))
-    f._on_message(m)
-    assert seen == [(m, {"K1": "INFY"})]
+def test_limit_is_storage_bound_by_default(rec):
+    lim = rec.limits()
+    # 300 MB / (5 days x 3 MB) = 20 stocks
+    assert lim["safe_max"] == 20 and lim["binding"] == "storage limit"
+    assert lim["caution_at"] == 14 and lim["measured"] is False
+    rec.set_max_mb(1500)
+    assert rec.limits()["safe_max"] == 100
 
 
-def test_recording_does_not_import_or_touch_the_trading_modules():
-    import tick_recorder, tick_export
-    for mod in (tick_recorder, tick_export):
+def test_adding_beyond_the_safe_limit_is_refused_with_the_reason(rec):
+    rec.set_symbols(REAL[:20])
+    with pytest.raises(ValueError, match="safe limit of 20.*storage"):
+        rec.set_symbols(REAL[:21])
+    assert len(rec.settings()["symbols"]) == 20
+    rec.set_max_mb(600)
+    rec.set_symbols(REAL[:21])                    # raising the limit allows it
+
+
+def test_the_bots_own_subscriptions_come_off_the_upstox_budget(rec, monkeypatch):
+    rec.set_max_mb(tr.MAX_MAX_MB)
+    monkeypatch.setattr(tr, "bot_feed_usage", lambda: (1480, 1))
+    lim = rec.limits()
+    assert lim["upstox_room"] == 20 and lim["safe_max"] == 20
+    assert lim["binding"] == "Upstox subscription limit"
+    assert lim["bot_connections"] == 1
+
+
+def test_server_load_ceiling_applies_when_everything_else_is_roomy(rec):
+    rec.set_max_mb(tr.MAX_MAX_MB)
+    lim = rec.limits()
+    assert lim["safe_max"] == tr.MAX_STOCKS_CPU and lim["binding"] == "server load"
+
+
+def test_real_storage_per_stock_replaces_the_default_once_measured(rec):
+    mb = 1024 * 1024
+    rec.store.docs = [_chunk("2026-12-19", "INFY", 1000, 6 * mb),
+                      _chunk("2026-12-19", "TCS", 1000, 6 * mb),
+                      _chunk("2026-12-22", "INFY", 10, 99 * mb)]  # today is partial
+    per, measured = rec.mb_per_stock_day()
+    assert measured and 5.9 < per < 6.1
+    assert rec.limits()["safe_max"] == 9           # 300 / (5 x 6.0002), rounded DOWN
+
+
+def test_limits_report_the_projection_for_the_selection(rec):
+    rec.set_symbols(REAL[:10])
+    lim = rec.limits()
+    assert lim["selected"] == 10 and lim["est_mb_per_day"] == 30.0
+    assert lim["est_days_kept"] == 10.0
+
+
+# --------------------------------------------------------------------------- #
+#  Isolation: the recorder shares nothing with the trading code
+# --------------------------------------------------------------------------- #
+def test_the_trading_feed_is_not_touched_by_this_feature():
+    import data_feed
+    assert not hasattr(data_feed, "add_message_tap")
+    assert "_message_taps" not in open(data_feed.__file__, encoding="utf-8").read()
+
+
+def test_recording_does_not_import_the_trading_modules():
+    import tick_recorder, tick_export, tick_stream
+    for mod in (tick_recorder, tick_export, tick_stream):
         src = open(mod.__file__, encoding="utf-8").read()
         for banned in ("import engine", "import strategy_runner",
                        "import exit_manager", "import broker_api",
-                       "import risk_manager", "import fleet_broadcast"):
-            assert banned not in src
+                       "import risk_manager", "import fleet_broadcast",
+                       "import data_feed", "from data_feed",
+                       "from strategy_runner", "from engine"):
+            assert banned not in src, (mod.__name__, banned)
+
+
+def test_bot_usage_peek_counts_only_live_upstox_feeds(monkeypatch):
+    import types
+
+    class UpstoxWebSocketFeed: ...
+    class SimulatedFeed: ...
+    pool = {"a": {"feed": UpstoxWebSocketFeed(), "symbols": {"A", "B"}},
+            "b": {"feed": SimulatedFeed(), "symbols": {"C"}},
+            "c": {"feed": UpstoxWebSocketFeed(), "symbols": {"A"}}}
+    monkeypatch.setitem(sys_modules(), "strategy_runner",
+                        types.SimpleNamespace(_feed_pool=pool))
+    assert tr.bot_feed_usage() == (3, 2)
+    monkeypatch.delitem(sys_modules(), "strategy_runner")
+    assert tr.bot_feed_usage() == (0, 0)
+
+
+def sys_modules():
+    import sys
+    return sys.modules
 
 
 # --------------------------------------------------------------------------- #
@@ -417,6 +576,7 @@ def test_status_reports_dates_sizes_and_symbols(rec):
     assert [s["symbol"] for s in st["dates"][0]["symbols"]] == ["INFY", "TCS"]
     assert st["ticks_session"] == 3 and st["symbols_today"] == {"INFY": 2, "TCS": 1}
     assert st["max_mb"] == tr.DEFAULT_MAX_MB and st["used_mb"] >= 0
+    assert st["limits"]["safe_max"] == 20 and st["symbols"] == []
 
 
 # --------------------------------------------------------------------------- #

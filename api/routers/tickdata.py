@@ -26,6 +26,10 @@ class TickSettings(BaseModel):
     max_mb: int
 
 
+class TickSymbols(BaseModel):
+    symbols: list[str]
+
+
 def _valid_date(text: str) -> str:
     try:
         return _date.fromisoformat(text).isoformat()
@@ -58,6 +62,26 @@ def settings(req: TickSettings, _: CurrentUser = Depends(require_admin)):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return tick_recorder.recorder.status()
+
+
+@router.get("/instruments")
+def instruments(_: CurrentUser = Depends(require_admin)):
+    """Every stock the recorder can subscribe to (Indian equity + MCX)."""
+    import config
+    return [{"symbol": i.symbol, "segment": i.segment.value,
+             "name": getattr(i, "name", "") or i.symbol}
+            for i in config.ALL_INSTRUMENTS
+            if i.segment != config.Segment.US_EQUITY]
+
+
+@router.put("/symbols")
+def symbols(req: TickSymbols, _: CurrentUser = Depends(require_admin)):
+    """Choose the stocks to record — independent of the bot's. Applied live to
+    a running recorder; refused beyond the safe limit."""
+    try:
+        return tick_recorder.recorder.set_symbols(req.symbols)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 
 @router.get("/download")

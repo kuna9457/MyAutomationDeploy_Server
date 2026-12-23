@@ -3,18 +3,22 @@ tick_recorder.py
 ADMIN-ONLY recorder of every live Upstox tick for the stocks the bot trades.
 
 What it is
-  A passive listener. It registers one "tap" on the market-data socket the bot
-  ALREADY holds (data_feed.add_message_tap) and copies each tick into MongoDB,
-  date-wise. It never opens a socket of its own: the broker allows one
-  market-data socket per token, so a second would be refused or would starve
-  the trading feed.
+  A recorder with its OWN stock list (chosen on the Tick Data tab, independent
+  of what the bot trades) and its OWN Upstox market-data connection
+  (tick_stream.py). It shares nothing with the bot's feed — no socket, no
+  subscription, no history calls — and does not change a line of the trading
+  code. Upstox allows 2 connections per user and 1,500 full-mode instruments
+  combined; the bot uses one connection, the recorder the other, and limits()
+  works out how many stocks are SAFE before one can be added.
 
 What it is not
-  It decides nothing, sizes nothing and places nothing. The tap only puts the
-  raw message on a bounded queue; a separate writer thread does all parsing,
-  compression and database work. If that thread is slow, stalled or dead the
-  queue fills and ticks are DROPPED (and counted) — the feed is never delayed.
-  Nothing in engine / strategy_runner / exit_manager imports this module.
+  It decides nothing, sizes nothing and places nothing. The stream's callback
+  only puts the raw message on a bounded queue; a separate writer thread does
+  all parsing, compression and database work. If that thread is slow, stalled
+  or dead the queue fills and ticks are DROPPED (and counted).
+  Nothing in engine / strategy_runner / exit_manager / data_feed imports this
+  module, and it imports none of them (it only PEEKS at the bot's feed pool via
+  sys.modules, read-only, to show how many connections the bot already holds).
 
 What is stored (one row per tick, columns in COLUMNS)
   exchange time, received time, LTP, last qty, previous close, day volume,
@@ -40,6 +44,7 @@ from __future__ import annotations
 
 import json
 import queue
+import sys
 import threading
 import time
 import zlib
@@ -49,7 +54,6 @@ from typing import Any, Iterator, Optional
 
 import config
 import config_store
-import data_feed
 import mongo_client
 
 COLLECTION = "tick_data"
@@ -80,6 +84,21 @@ MIN_MAX_MB = 50
 MAX_MAX_MB = 50_000
 #: A feed that has not delivered a tick for this long is "not receiving".
 RECEIVING_WINDOW = 30.0
+
+# -- Upstox Market Data Feed V3 limits (upstox.com/developer, Dec 2026) ------- #
+UPSTOX_CONNECTIONS = 2          # per user (5 with Upstox Plus)
+UPSTOX_FULL_KEYS = 1500         # full-mode instrument keys, combined
+# -- planning numbers for the "safe stocks" bar -------------------------------- #
+#: Keep at least this many days inside the space limit before the oldest goes.
+KEEP_DAYS = 5
+#: MB per stock per day until real data says otherwise (~60k ticks x 53 bytes).
+DEFAULT_MB_PER_STOCK_DAY = 3.0
+#: Parsing + compressing costs ~60 us a tick; this many stocks is ~2% of a core
+#: at a busy 3 ticks/s each, comfortably away from starving the bot's threads.
+MAX_STOCKS_CPU = 300
+#: Reconnect check — a dead socket (overnight token expiry) is rebuilt with the
+#: current token no more often than this.
+RECONNECT_SECONDS = 45.0
 
 
 # --------------------------------------------------------------------------- #
@@ -203,13 +222,52 @@ class MongoStore:
             yield doc["symbol"], unpack(doc["data"])
 
 
+def market_token() -> str:
+    """The Upstox token market data is read with — the same one the bot uses."""
+    return config.UPSTOX_LIVE_ACCESS_TOKEN or config.UPSTOX_SANDBOX_TOKEN
+
+
+def bot_feed_usage() -> tuple[int, int]:
+    """(full-mode keys, connections) the BOT's own Upstox feeds hold right now.
+    Read-only peek through sys.modules — nothing is imported from, or changed
+    in, the trading code. (0, 0) when the bot has no live feed."""
+    pool = getattr(sys.modules.get("strategy_runner"), "_feed_pool", None)
+    keys = conns = 0
+    try:
+        for entry in list((pool or {}).values()):
+            if type(entry.get("feed")).__name__ != "UpstoxWebSocketFeed":
+                continue
+            conns += 1
+            keys += len(entry.get("symbols") or ())
+    except Exception:
+        return 0, 0
+    return keys, conns
+
+
+def recordable(symbol: str):
+    """The Instrument for a symbol the recorder may subscribe to, or None."""
+    inst = config.INSTRUMENTS_BY_SYMBOL.get(symbol)
+    if inst is None or inst.segment == config.Segment.US_EQUITY:
+        return None
+    return inst
+
+
+def _default_stream(token: str, ingest):
+    from tick_stream import UpstoxTickStream
+    return UpstoxTickStream(token, ingest)
+
+
 # --------------------------------------------------------------------------- #
 #  The recorder
 # --------------------------------------------------------------------------- #
 class TickRecorder:
     def __init__(self, store: Any = None, flush_seconds: float = FLUSH_SECONDS,
-                 maintain_seconds: float = MAINTAIN_SECONDS) -> None:
+                 maintain_seconds: float = MAINTAIN_SECONDS,
+                 stream_factory: Any = None) -> None:
         self.store = store or MongoStore()
+        self._stream_factory = stream_factory or _default_stream
+        self._stream: Any = None
+        self._last_connect = 0.0
         self.flush_seconds = flush_seconds
         self.maintain_seconds = maintain_seconds
         self._q: queue.Queue = queue.Queue(maxsize=QUEUE_MAX)
@@ -244,8 +302,10 @@ class TickRecorder:
             mb = int(data.get("max_mb", DEFAULT_MAX_MB))
         except (TypeError, ValueError):
             mb = DEFAULT_MAX_MB
+        syms = [str(x) for x in (data.get("symbols") or [])]
         return {"enabled": bool(data.get("enabled", False)),
-                "max_mb": min(MAX_MAX_MB, max(MIN_MAX_MB, mb))}
+                "max_mb": min(MAX_MAX_MB, max(MIN_MAX_MB, mb)),
+                "symbols": syms}
 
     def _save(self, **patch) -> dict:
         cur = self.settings()
@@ -264,15 +324,46 @@ class TickRecorder:
     def armed(self) -> bool:
         return self._armed
 
+    def _key_map(self, symbols: list[str]) -> dict[str, str]:
+        """{instrument_key: symbol}, resolved NOW (MCX contracts roll)."""
+        out = {}
+        for sym in symbols:
+            inst = recordable(sym)
+            if inst is not None:
+                out[inst.instrument_key] = sym
+        return out
+
     def start(self) -> dict:
-        """Arm the recorder. Raises RuntimeError when Mongo is unreachable."""
+        """Arm the recorder: open its own Upstox connection on the chosen
+        stocks. Raises RuntimeError with the reason when it cannot."""
         with self._lock:
             if self._armed and self._thread is not None and self._thread.is_alive():
                 return self.status()
+            syms = [s for s in self.settings()["symbols"] if recordable(s)]
+            if not syms:
+                raise RuntimeError("Cannot start: pick at least one stock first.")
+            token = market_token()
+            if not token:
+                raise RuntimeError("Cannot start: no Upstox token — connect "
+                                   "your Upstox account first.")
+            _keys, bot_conns = bot_feed_usage()
+            if bot_conns >= UPSTOX_CONNECTIONS:
+                raise RuntimeError(
+                    f"Cannot start: your bot already holds {bot_conns} Upstox "
+                    f"connections and Upstox allows {UPSTOX_CONNECTIONS} per "
+                    f"user. Stop one bot run first.")
             try:
                 self.store.ping()
             except Exception as exc:
                 raise RuntimeError(f"Cannot start: {exc}")
+            stream = self._stream_factory(token, self.ingest)
+            try:
+                stream.start(self._key_map(syms))
+            except Exception as exc:
+                raise RuntimeError(f"Cannot start: could not open the Upstox "
+                                   f"connection ({exc})")
+            self._stream = stream
+            self._last_connect = time.monotonic()
             self.last_error = ""
             self.space_full = False
             self._running = True
@@ -280,15 +371,23 @@ class TickRecorder:
             self._thread = threading.Thread(target=self._loop, daemon=True,
                                             name="tick-recorder")
             self._thread.start()
-            data_feed.add_message_tap(self._tap)
             self._save(enabled=True)
         return self.status()
 
+    def _stop_stream(self) -> None:
+        st, self._stream = self._stream, None
+        if st is not None:
+            try:
+                st.stop()
+            except Exception:
+                pass
+
     def stop(self) -> dict:
-        """Disarm, write whatever is buffered and end the writer thread."""
+        """Disarm, close the connection, write whatever is buffered and end
+        the writer thread."""
         with self._lock:
             self._armed = False
-            data_feed.remove_message_tap(self._tap)
+            self._stop_stream()
             self._running = False
             t = self._thread
         if t is not None and t.is_alive():
@@ -306,14 +405,105 @@ class TickRecorder:
             self.last_error = str(exc)
             print(f"[tick-recorder] could not resume: {exc}")
 
-    # -- the tap (runs on the feed's thread: no work, no blocking) ---------- #
-    def _tap(self, message, key_to_symbol) -> None:
+    # -- choosing stocks ---------------------------------------------------- #
+    def set_symbols(self, symbols: list[str]) -> dict:
+        """Save the stock list (live: applied to a running connection with no
+        reconnect). Refuses anything unknown, US, duplicated, or beyond the
+        SAFE limit computed by limits()."""
+        seen, clean = set(), []
+        for sym in symbols:
+            if sym in seen:
+                continue
+            seen.add(sym)
+            if recordable(sym) is None:
+                raise ValueError(f"{sym!r} cannot be recorded (unknown, or a US "
+                                 f"stock — those do not come from Upstox).")
+            clean.append(sym)
+        lim = self.limits(len(clean))
+        if len(clean) > lim["safe_max"]:
+            raise ValueError(
+                f"{len(clean)} stocks is over the safe limit of "
+                f"{lim['safe_max']} ({lim['binding']}). Remove some, or raise "
+                f"the storage limit.")
+        with self._lock:
+            self._save(symbols=clean)
+            if self._armed and self._stream is not None:
+                self._stream.update(self._key_map(clean))
+        return self.status()
+
+    # -- how many stocks are SAFE ------------------------------------------- #
+    def mb_per_stock_day(self) -> tuple[float, bool]:
+        """(MB per stock per day, measured?) — from COMPLETED days in the
+        ledger when there are any, else the planning default."""
+        today = config.now_ist().date().isoformat()
+        rows = [e for e in self.usage() if e["date"] < today and e.get("n", 0) > 0]
+        if not rows:
+            return DEFAULT_MB_PER_STOCK_DAY, False
+        mb = sum(est_bytes(e) for e in rows) / len(rows) / 1024 / 1024
+        return max(0.2, mb), True
+
+    def limits(self, selected: Optional[int] = None) -> dict:
+        """The stricter of three ceilings, so the bar means something:
+          * Upstox  — 1,500 full-mode keys combined, minus the bot's own;
+          * storage — enough room to keep KEEP_DAYS days inside the MB limit;
+          * CPU     — a fixed ceiling well inside what the server can parse."""
+        st = self.settings()
+        sel = len(st["symbols"]) if selected is None else selected
+        bot_keys, bot_conns = bot_feed_usage()
+        per, measured = self.mb_per_stock_day()
+        upstox = max(0, UPSTOX_FULL_KEYS - bot_keys)
+        storage = int(st["max_mb"] / (KEEP_DAYS * per))
+        cands = {"Upstox subscription limit": upstox,
+                 "storage limit": storage, "server load": MAX_STOCKS_CPU}
+        binding = min(cands, key=lambda k: cands[k])
+        safe = max(0, cands[binding])
+        return {
+            "selected": sel, "safe_max": safe, "binding": binding,
+            "caution_at": int(safe * 0.7),
+            "upstox_room": upstox, "upstox_keys_total": UPSTOX_FULL_KEYS,
+            "bot_keys": bot_keys, "bot_connections": bot_conns,
+            "connections_allowed": UPSTOX_CONNECTIONS,
+            "storage_stocks": storage, "keep_days": KEEP_DAYS,
+            "mb_per_stock_day": round(per, 2), "measured": measured,
+            "est_mb_per_day": round(sel * per, 1),
+            "est_days_kept": (round(st["max_mb"] / (sel * per), 1)
+                              if sel and per else None),
+        }
+
+    # -- the stream's callback (SDK thread: no work, no blocking) ----------- #
+    def ingest(self, message, key_to_symbol) -> None:
         if not self._armed:
             return
         try:
             self._q.put_nowait((int(time.time() * 1000), message, key_to_symbol))
         except queue.Full:
             self.dropped += 1
+
+    def _ensure_stream(self) -> None:
+        """A socket that died (the broker token expires overnight) is rebuilt
+        with the CURRENT token, at most every RECONNECT_SECONDS."""
+        st = self._stream
+        if not self._armed or st is None or getattr(st, "connected", True):
+            return
+        if time.monotonic() - self._last_connect < RECONNECT_SECONDS:
+            return
+        self._last_connect = time.monotonic()
+        token = market_token()
+        if not token:
+            self.last_error = "No Upstox token — connect your Upstox account."
+            return
+        _k, bot_conns = bot_feed_usage()
+        if bot_conns >= UPSTOX_CONNECTIONS:
+            self.last_error = (f"Waiting: the bot holds {bot_conns} Upstox "
+                               f"connections (limit {UPSTOX_CONNECTIONS}).")
+            return
+        try:
+            self._stop_stream()
+            fresh = self._stream_factory(token, self.ingest)
+            fresh.start(self._key_map(self.settings()["symbols"]))
+            self._stream = fresh
+        except Exception as exc:
+            self.last_error = f"Reconnect failed: {exc}"
 
     # -- writer thread ------------------------------------------------------ #
     def _process(self, item) -> None:
@@ -428,7 +618,7 @@ class TickRecorder:
                                f"paused. Raise the limit or trade fewer stocks.")
             self._armed = False
             self._running = False
-            data_feed.remove_message_tap(self._tap)
+            self._stop_stream()
             self._save(enabled=False)
 
     def _loop(self) -> None:
@@ -452,6 +642,7 @@ class TickRecorder:
                     return
                 if now - last_maint >= self.maintain_seconds:
                     self.enforce_limit()
+                    self._ensure_stream()
                     last_maint = now
             except Exception as exc:                 # never let the thread die
                 self.last_error = f"{type(exc).__name__}: {exc}"
@@ -492,6 +683,10 @@ class TickRecorder:
         return {
             "armed": self._armed, "alive": alive, "receiving": receiving,
             "enabled": st["enabled"], "max_mb": st["max_mb"],
+            "symbols": st["symbols"], "limits": self.limits(),
+            "stream_error": getattr(self._stream, "error", "") if self._stream else "",
+            "stream_connected": bool(self._stream is not None
+                                     and getattr(self._stream, "connected", False)),
             "used_mb": round(used / 1024 / 1024, 2),
             "ticks_session": self.ticks_session,
             "symbols_today": dict(sorted(self.symbols_today.items())),
