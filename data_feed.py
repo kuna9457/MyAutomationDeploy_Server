@@ -321,6 +321,35 @@ def _fetch_rest_candles(hist_api, inst: Instrument, mode: Mode,
 #  unlike the read-only history endpoints), it degrades to REST polling so the
 #  bot keeps running; status() shows which mode is live.
 # --------------------------------------------------------------------------- #
+# --------------------------------------------------------------------------- #
+#  Raw-message taps (tick_recorder.py)
+#
+#  A tap is a function `tap(message, key_to_symbol)` called with each RAW
+#  WebSocket message BEFORE the feed does anything with it. It exists so the
+#  admin's Tick Data recorder can listen to the socket the bot already holds —
+#  the broker allows one market-data socket per token, so the recorder must
+#  never open a second.
+#
+#  Contract, because this sits in the trading path:
+#    * With no tap registered (the default) the cost is one empty-list check.
+#    * A tap may NOT block, mutate the message, or raise. The call is wrapped
+#      anyway: an exception in a tap is swallowed and can never reach the feed.
+# --------------------------------------------------------------------------- #
+_message_taps: list = []
+
+
+def add_message_tap(fn) -> None:
+    if fn not in _message_taps:
+        _message_taps.append(fn)
+
+
+def remove_message_tap(fn) -> None:
+    try:
+        _message_taps.remove(fn)
+    except ValueError:
+        pass
+
+
 class UpstoxWebSocketFeed(MarketDataFeed):
     def __init__(self, access_token: str, mode: Mode,
                  reseed_seconds: float = 120.0, history_days: int = 0):
@@ -511,6 +540,12 @@ class UpstoxWebSocketFeed(MarketDataFeed):
     def _on_message(self, message) -> None:
         if not isinstance(message, dict):
             return
+        if _message_taps:
+            for _tap in list(_message_taps):
+                try:
+                    _tap(message, self._key_to_symbol)
+                except Exception:
+                    pass          # a tap can never affect the feed
         feeds = message.get("feeds", {})
         for key, feed in feeds.items():
             sym = self._key_to_symbol.get(key)

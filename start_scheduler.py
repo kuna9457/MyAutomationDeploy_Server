@@ -7,12 +7,21 @@ Why: broker tokens are authorised by hand each morning, and the bot then sits
 idle because nobody pressed Start. This presses it.
 
 What it does and does not do
-  * It only STARTS. It goes through the very same `bot.start_bot` an admin's
-    Start button calls, so validation, sizing, risk limits, the strategy board,
-    "start clients too" fan-out and every refusal (no token, simulated feed on
-    Live, ...) behave identically. Nothing about how a trade is decided or
-    sized lives here (Immutable Rules #1, #4, #8).
-  * It never stops or restarts anything. A bot already running is left alone.
+  * It goes through the very same `bot.start_bot` an admin's Start button
+    calls, so validation, sizing, risk limits, the strategy board, "start
+    clients too" fan-out and every refusal (no token, simulated feed on Live,
+    ...) behave identically. Nothing about how a trade is decided or sized
+    lives here (Immutable Rules #1, #4, #8).
+  * A bot STILL RUNNING when the scheduled time arrives (left on from the day
+    before, on an overnight-expired broker token and yesterday's settings) is
+    stopped and started again from the saved setup — exactly Stop then Start.
+    Open positions are re-hydrated by the new engine, as for any restart.
+  * Optional `sync_clients`: after a successful (re)start, the clients'
+    broadcast is synced to what the admin's bot is now running, through the
+    very same code as the sidebar's "Sync clients to my bot" button. For a Live
+    run that tells client accounts to place real orders, so the box is OFF by
+    default and ticking it is the admin's standing confirmation. A failed sync
+    is reported in the panel and never undoes or retries the start.
   * Once per day. The day is recorded when the start SUCCEEDS or after the
     retry budget is spent, so a restart of the server cannot start it twice.
   * Failures (usually "broker not connected yet") are retried every minute for
@@ -68,6 +77,8 @@ def _defaults() -> dict:
             #: explicit (14:58) so the panel always shows what will be used;
             #: it overrides whatever the saved setup carried.
             "square_off_time": DEFAULT_SQUARE_OFF, "square_off_enabled": True,
+            #: After the scheduled (re)start, sync the clients' broadcast.
+            "sync_clients": False,
             "last_run": {}}
 
 
@@ -108,7 +119,8 @@ def validate(raw: dict) -> dict:
     return {"enabled": on, "preset": name, "time": clock.strftime("%H:%M"),
             "days": days, "skip_dates": sorted(set(skips)),
             "square_off_time": so.strftime("%H:%M"),
-            "square_off_enabled": bool(raw.get("square_off_enabled", True))}
+            "square_off_enabled": bool(raw.get("square_off_enabled", True)),
+            "sync_clients": bool(raw.get("sync_clients", False))}
 
 
 def save(raw: dict) -> dict:
@@ -181,9 +193,30 @@ def _request_from(preset: presets.ControlPreset, sched: dict):
         exit_style=preset.exit_style, trail_atr_mult=preset.trail_atr_mult)
 
 
-def start_now(sched: Optional[dict] = None) -> dict:
+def _sync_clients(admin) -> str:
+    """Sync the clients' broadcast to the admin's now-running bot. Returns a
+    short sentence for the panel; never raises."""
+    try:
+        from fastapi import HTTPException
+        from api.routers import fleet as fleet_router
+        try:
+            res = fleet_router.sync_broadcast_to_admin(
+                fleet_router.SyncFromAdmin(confirm_live=True), admin)
+        except HTTPException as exc:
+            return f"Clients NOT synced: {exc.detail}"
+        if res.get("changed") is False:
+            return "Clients were already on the same settings."
+        return "Clients synced to the new run."
+    except Exception as exc:                  # never undo a good start
+        return f"Clients NOT synced: {type(exc).__name__}: {exc}"
+
+
+def start_now(sched: Optional[dict] = None, restart_running: bool = True) -> dict:
     """One start attempt from the scheduled setup. Returns {ok, message}.
-    Never raises."""
+    Never raises.
+
+    `restart_running`: a bot that is still running is stopped and started
+    again (the scheduled behaviour). With False it is left untouched."""
     sched = sched or get()
     name = sched.get("preset") or ""
     preset = presets.get(name)
@@ -196,17 +229,27 @@ def start_now(sched: Optional[dict] = None) -> dict:
 
         admin = _admin_user()
         running = engine_registry.get_engine(admin.username)
-        if running is not None and running.state.running:
-            return {"ok": True, "already": True,
-                    "message": "Bot was already running — left untouched."}
+        was_running = running is not None and running.state.running
+        if was_running:
+            if not restart_running:
+                return {"ok": True, "already": True,
+                        "message": "Bot was already running — left untouched."}
+            # Stop EVERY engine of the admin (a strategy board runs several),
+            # the same call the Stop button makes.
+            engine_registry.stop_engine(admin.username)
         # The setup's per-stock settings are what start_bot reads for this
         # mode, so restore them exactly as loading the setup would.
         presets.apply(name)
         try:
             bot_router.start_bot(_request_from(preset, sched), admin)
         except HTTPException as exc:
-            return {"ok": False, "message": str(exc.detail)}
-        return {"ok": True, "message": f"Started “{name}”."}
+            gone = " The running bot had already been stopped." if was_running else ""
+            return {"ok": False, "message": f"{exc.detail}{gone}"}
+        msg = (f"Stopped the running bot and restarted “{name}”."
+               if was_running else f"Started “{name}”.")
+        if sched.get("sync_clients"):
+            msg += " " + _sync_clients(admin)
+        return {"ok": True, "restarted": was_running, "message": msg}
     except Exception as exc:                  # never let the thread die
         return {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
 

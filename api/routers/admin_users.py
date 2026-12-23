@@ -552,10 +552,13 @@ def put_start_schedule(req: StartScheduleRequest):
 
 
 @router.post("/start-schedule/run-now")
-def run_start_schedule_now():
-    """Start the scheduled setup right now (does not count as today's run)."""
+def run_start_schedule_now(restart: bool = False):
+    """Start the scheduled setup right now (does not count as today's run).
+    A bot already running is left alone unless `restart=true`, in which case it
+    is stopped and started again from the setup (and the clients are synced if
+    the schedule has that ticked)."""
     import start_scheduler
-    res = start_scheduler.start_now()
+    res = start_scheduler.start_now(restart_running=restart)
     if not res["ok"]:
         raise HTTPException(400, res["message"])
     return res

@@ -99,3 +99,112 @@ def test_scheduled_start_uses_the_panels_square_off():
     assert ss._request_from(presets.ControlPreset(square_off_time="15:09"), s
                             ).square_off_time == "14:30"
     assert ss._defaults()["square_off_time"] == "14:58"
+
+
+# --------------------------------------------------------------------------- #
+#  A bot still running at the scheduled time is restarted; clients can be synced
+# --------------------------------------------------------------------------- #
+class _Eng:
+    def __init__(self, running):
+        self.state = type("S", (), {"running": running})()
+
+
+@pytest.fixture
+def world(monkeypatch):
+    """Fake the bot router, registry, fleet and presets around start_now."""
+    w = {"running": False, "log": [], "start_error": None, "sync": None}
+    monkeypatch.setattr(ss, "_admin_user", lambda: type("U", (), {"username": "admin"})())
+    monkeypatch.setattr(ss.presets, "apply", lambda n: w["log"].append("apply"))
+    monkeypatch.setattr("api.engine_registry.get_engine",
+                        lambda owner: _Eng(w["running"]) if w["running"] else None)
+
+    def stop(owner):
+        w["log"].append("stop")
+        w["running"] = False
+        return True
+    monkeypatch.setattr("api.engine_registry.stop_engine", stop)
+
+    def start(req, user):
+        w["log"].append("start")
+        if w["start_error"]:
+            from fastapi import HTTPException
+            raise HTTPException(400, w["start_error"])
+        w["running"] = True
+        return {"ok": True}
+    monkeypatch.setattr("api.routers.bot.start_bot", start)
+
+    def sync(req, user):
+        w["log"].append(f"sync(confirm_live={req.confirm_live})")
+        if isinstance(w["sync"], Exception):
+            raise w["sync"]
+        return w["sync"] or {"changed": True}
+    monkeypatch.setattr("api.routers.fleet.sync_broadcast_to_admin", sync)
+    return w
+
+
+def test_a_running_bot_is_stopped_then_started_again(world):
+    world["running"] = True
+    res = ss.start_now(sched())
+    assert res["ok"] and res["restarted"]
+    assert world["log"] == ["stop", "apply", "start"]
+    assert "restarted" in res["message"]
+
+
+def test_a_stopped_bot_is_just_started(world):
+    res = ss.start_now(sched())
+    assert world["log"] == ["apply", "start"] and not res["restarted"]
+
+
+def test_manual_now_can_still_leave_a_running_bot_alone(world):
+    world["running"] = True
+    res = ss.start_now(sched(), restart_running=False)
+    assert res["ok"] and res["already"] and world["log"] == []
+
+
+def test_clients_are_synced_only_when_ticked(world):
+    ss.start_now(sched())
+    assert not any(x.startswith("sync") for x in world["log"])
+    world["log"].clear()
+    world["running"] = False
+    res = ss.start_now(sched(sync_clients=True))
+    assert world["log"] == ["apply", "start", "sync(confirm_live=True)"]
+    assert "Clients synced" in res["message"]
+
+
+def test_sync_happens_after_a_restart_too(world):
+    world["running"] = True
+    ss.start_now(sched(sync_clients=True))
+    assert world["log"] == ["stop", "apply", "start", "sync(confirm_live=True)"]
+
+
+def test_a_failed_sync_never_fails_or_undoes_the_start(world):
+    from fastapi import HTTPException
+    world["sync"] = HTTPException(400, "Your bot is running several strategies")
+    res = ss.start_now(sched(sync_clients=True))
+    assert res["ok"] and "NOT synced" in res["message"] and "several" in res["message"]
+    world["sync"] = RuntimeError("hub down")
+    world["running"] = False
+    res = ss.start_now(sched(sync_clients=True))
+    assert res["ok"] and "NOT synced" in res["message"]
+
+
+def test_already_matching_clients_are_reported_not_restarted(world):
+    world["sync"] = {"changed": False}
+    res = ss.start_now(sched(sync_clients=True))
+    assert "already on the same settings" in res["message"]
+
+
+def test_no_sync_when_the_start_itself_fails(world):
+    world["start_error"] = "Connect your Upstox account first"
+    world["running"] = True
+    res = ss.start_now(sched(sync_clients=True))
+    assert not res["ok"] and "Upstox" in res["message"]
+    assert "already been stopped" in res["message"]
+    assert not any(x.startswith("sync") for x in world["log"])
+
+
+def test_sync_clients_is_saved_and_defaults_off():
+    assert ss._defaults()["sync_clients"] is False
+    assert ss.validate({"enabled": False})["sync_clients"] is False
+    assert ss.validate({"enabled": True, "preset": "A", "days": [0],
+                        "sync_clients": True})["sync_clients"] is True

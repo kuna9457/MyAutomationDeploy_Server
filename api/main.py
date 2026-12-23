@@ -75,6 +75,10 @@ async def _lifespan(_app: FastAPI):
         # Admin's weekly/monthly performance workbooks (performance_reports.py).
         import performance_reports
         performance_reports.start_background()
+        # Admin's live tick recorder (tick_recorder.py): resumes only if the
+        # admin left it on. A passive listener — touches no trading code.
+        import tick_recorder
+        tick_recorder.start_background()
     yield
 
 
@@ -169,3 +173,6 @@ if not hub_link.is_worker():
     app.include_router(fleet.router)
     # Telegram signal channel — admin's, so hub only, like the broadcast.
     app.include_router(telegram.router)
+    # Tick Data recorder — admin's, hub only; its own Start/Stop.
+    from api.routers import tickdata
+    app.include_router(tickdata.router)

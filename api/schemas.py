@@ -505,3 +505,5 @@ class StartScheduleRequest(BaseModel):
     #: Auto square-off for the scheduled run, HH:MM IST.
     square_off_time: str = "14:58"
     square_off_enabled: bool = True
+    #: After the scheduled (re)start, sync the clients' broadcast to the run.
+    sync_clients: bool = False

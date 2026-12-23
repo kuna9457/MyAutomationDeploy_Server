@@ -20,6 +20,7 @@ import smtplib
 import ssl
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 
@@ -46,6 +47,7 @@ FOLLOWUPS = {
         "This is our last reminder about the free 7-day trial. We will not follow up on it again."),
 }
 DATE = "%Y-%m-%d %H:%M"
+WHATSAPP = "918532821733"                 # WhatsApp number given by the owner
 
 
 def init(path=SHEET):
@@ -154,14 +156,18 @@ def build(stage, name, to, sender, values):
         signature = tpl[tpl.rindex("<p", 0, tpl.index("Questions?")):tpl.rindex("</div>")]
         signature = signature.replace("Merry Christmas,", "Thanks and Regards")
         body = ('<html><body style="font-family:Verdana,Arial,sans-serif;font-size:14px;">'
-                f'<p>Hi {{{{name}}}},</p><p>{line}</p><p>Reply <b>"GIFT"</b> to start.</p>'
+                f'<p>Hi {{{{name}}}},</p><p>{line}</p><p>Reply <b>"Click"</b> to this email or on WhatsApp (+91-8532821733) to start.</p>'
                 f'{signature}</body></html>')
+    ask = (f"Click. I want to start the free 7-day Algo Trial. Please share my username and password."
+           f"\nName: {'' if name == 'there' else name}\nEmail: {to}")
+    values = {**values, "wa_link": f"https://wa.me/{WHATSAPP}?text={urllib.parse.quote(ask)}"}
     for key, value in {**values, "name": html.escape(name)}.items():
         body = body.replace("{{" + key + "}}", value)
     if "{{" in re.sub(r"<!--.*?-->", "", body, flags=re.S):
         sys.exit("A placeholder was left unfilled; nothing sent.")
     # plain-text part says the same as the HTML: a mismatch counts against a mail in spam filters
     plain = re.sub(r"<!--.*?-->|<head>.*?</head>|<!DOCTYPE[^>]*>", "", body, flags=re.S)
+    plain = re.sub(r'<a href="(https://wa\.me/[^"]+)"[^>]*>(.*?)</a>', r"\2 (\1)", plain, flags=re.S)
     plain = re.sub(r"</td>\s*(?=<td)", " | ", plain)
     plain = re.sub(r"<br>\s*|</p>\s*|</tr>\s*", "\n", plain)
     plain = html.unescape(re.sub(r"<[^>]+>", "", plain))
